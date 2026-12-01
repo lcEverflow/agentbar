@@ -44,10 +44,7 @@ class _Quota:
         return dict(self.statuses[tool])
 
 
-class _Core:
-    def __init__(self):
-        self.quota = _Quota()
-
+class _Monitor(_Quota):
     def snapshot(self):
         return {
             "quota": {
@@ -60,13 +57,13 @@ class _Core:
 
 def _controller(tmp_path):
     settings = load_settings(tmp_path / "provider-window-state")
-    core = _Core()
-    controller = ProviderSettingsWindowController.alloc().initWithCore_settings_(
+    core = _Monitor()
+    controller = ProviderSettingsWindowController.alloc().initWithMonitor_settings_(
         core, settings
     )
     controller._build()
     controller._credential_status = {
-        source: dict(status) for source, status in core.quota.statuses.items()
+        source: dict(status) for source, status in core.statuses.items()
     }
     controller._reload_controls()
     return controller, core, settings
@@ -109,7 +106,7 @@ def test_native_provider_window_contains_all_quota_sources(tmp_path):
 
 def test_native_cli_detection_never_blocks_appkit_main_thread(tmp_path):
     settings = load_settings(tmp_path / "nonblocking-provider-window")
-    core = _Core()
+    core = _Monitor()
     started = threading.Event()
     release = threading.Event()
     calls = []
@@ -118,10 +115,10 @@ def test_native_cli_detection_never_blocks_appkit_main_thread(tmp_path):
         calls.append((tool, kwargs))
         started.set()
         assert release.wait(2)
-        return dict(core.quota.statuses[tool])
+        return dict(core.statuses[tool])
 
-    core.quota.credential_status = blocking_status
-    controller = ProviderSettingsWindowController.alloc().initWithCore_settings_(
+    core.credential_status = blocking_status
+    controller = ProviderSettingsWindowController.alloc().initWithMonitor_settings_(
         core, settings
     )
     controller._build()
@@ -148,10 +145,10 @@ def test_native_save_applies_slow_fetcher_reload_off_main_thread(tmp_path):
     def slow_reload(refresh=True):
         started.set()
         assert release.wait(2)
-        core.quota.reloads += 1
-        core.quota.reload_args.append(refresh)
+        core.reloads += 1
+        core.reload_args.append(refresh)
 
-    core.quota.reload_fetchers = slow_reload
+    core.reload_fetchers = slow_reload
     controller._enabled["codex"].setState_(1)
     try:
         before = time.monotonic()
@@ -276,10 +273,10 @@ def test_native_provider_save_updates_settings_and_refreshes(tmp_path):
         assert settings.providers["mytoken"]["refresh_seconds"] == 90
         assert settings.providers["mytoken"]["cookie"] == "SESSION=secret"
         assert settings.title_provider == "mytoken"
-        assert _wait_for(lambda: core.quota.refreshes == ["mytoken"])
-        assert core.quota.reloads == 1
-        assert core.quota.reload_args == [False]
-        assert core.quota.refreshes == ["mytoken"]
+        assert _wait_for(lambda: core.refreshes == ["mytoken"])
+        assert core.reloads == 1
+        assert core.reload_args == [False]
+        assert core.refreshes == ["mytoken"]
         assert "配置已保存" in str(controller._message.stringValue())
     finally:
         controller.window.close()
@@ -297,10 +294,10 @@ def test_native_subscription_sources_use_detected_cli_login(tmp_path):
         assert settings.quota_sources["codex"] == {
             "enabled": True, "model": "codex_other",
         }
-        assert _wait_for(lambda: core.quota.refreshes == ["claude", "codex"])
-        assert core.quota.reloads == 1
-        assert core.quota.reload_args == [False]
-        assert core.quota.refreshes == ["claude", "codex"]
+        assert _wait_for(lambda: core.refreshes == ["claude", "codex"])
+        assert core.reloads == 1
+        assert core.reload_args == [False]
+        assert core.refreshes == ["claude", "codex"]
     finally:
         controller.window.close()
 
@@ -329,10 +326,10 @@ def test_native_save_removes_legacy_subscription_secrets(tmp_path):
         assert "access_token" not in settings.quota_sources["codex"]
         assert "account_id" not in settings.quota_sources["codex"]
         assert settings.quota_sources["codex"]["model"] == "new-limit"
-        assert _wait_for(lambda: core.quota.refreshes == ["codex"])
-        assert core.quota.reloads == 1
-        assert core.quota.reload_args == [False]
-        assert core.quota.refreshes == ["codex"]
+        assert _wait_for(lambda: core.refreshes == ["codex"])
+        assert core.reloads == 1
+        assert core.reload_args == [False]
+        assert core.refreshes == ["codex"]
     finally:
         controller.window.close()
 
@@ -344,9 +341,9 @@ def test_native_manual_refresh_is_source_scoped(tmp_path):
         controller._reload_controls()
         controller.onRefreshSource_(controller._source_refresh_buttons["claude"])
         deadline = time.time() + 2
-        while time.time() < deadline and not core.quota.refreshes:
+        while time.time() < deadline and not core.refreshes:
             time.sleep(0.01)
-        assert core.quota.refreshes == ["claude"]
+        assert core.refreshes == ["claude"]
     finally:
         controller.window.close()
 
@@ -363,10 +360,10 @@ def test_native_can_save_enabled_source_while_cli_is_logged_out(tmp_path):
         controller._enabled["claude"].setState_(1)
         controller.onSave_(None)
 
-        assert _wait_for(lambda: core.quota.reloads == 1)
-        assert core.quota.reloads == 1
+        assert _wait_for(lambda: core.reloads == 1)
+        assert core.reloads == 1
         assert settings.quota_sources["claude"]["enabled"] is True
-        assert core.quota.refreshes == []
+        assert core.refreshes == []
         assert alerts == []
     finally:
         controller.window.close()
@@ -379,8 +376,8 @@ def test_native_non_source_setting_does_not_refresh_any_provider(tmp_path):
         controller.onSave_(None)
 
         assert settings.title_provider == "codex"
-        assert core.quota.reloads == 0
-        assert core.quota.refreshes == []
+        assert core.reloads == 0
+        assert core.refreshes == []
     finally:
         controller.window.close()
 
@@ -393,9 +390,9 @@ def test_native_auto_refresh_toggle_reschedules_without_fetching(tmp_path):
         controller.onSave_(None)
 
         assert settings.usage_auto_refresh is True
-        assert _wait_for(lambda: core.quota.reloads == 1)
-        assert core.quota.reload_args == [False]
-        assert core.quota.refreshes == []
+        assert _wait_for(lambda: core.reloads == 1)
+        assert core.reload_args == [False]
+        assert core.refreshes == []
     finally:
         controller.window.close()
 
@@ -411,8 +408,8 @@ def test_native_cookie_import_refreshes_only_imported_provider(tmp_path):
         controller._save_imported_cookie("mytoken", imported)
 
         assert settings.providers["mytoken"]["cookie"] == "session=secret"
-        assert core.quota.reload_args == [False]
-        assert core.quota.refreshes == ["mytoken"]
+        assert core.reload_args == [False]
+        assert core.refreshes == ["mytoken"]
     finally:
         controller.window.close()
 
@@ -507,8 +504,8 @@ def test_native_save_failure_rolls_back_all_settings(tmp_path, monkeypatch):
         assert settings.quota_sources == before["quota_sources"]
         assert settings.title_provider == before["title_provider"]
         assert settings.usage_auto_refresh == before["usage_auto_refresh"]
-        assert core.quota.reloads == 0
-        assert core.quota.refreshes == []
+        assert core.reloads == 0
+        assert core.refreshes == []
         assert alerts == [("无法保存额度设置", "配置文件写入失败，原设置未更改。")]
     finally:
         controller.window.close()
@@ -557,8 +554,8 @@ def test_native_destructive_provider_save_failure_keeps_cookie(tmp_path, monkeyp
 
         assert settings.providers["mytoken"]["cookie"] == "SESSION=keep-cookie"
         assert settings.providers["mytoken"]["enabled"] is True
-        assert core.quota.reloads == 0
-        assert core.quota.refreshes == []
+        assert core.reloads == 0
+        assert core.refreshes == []
         assert len(alerts) == 2
     finally:
         controller.window.close()

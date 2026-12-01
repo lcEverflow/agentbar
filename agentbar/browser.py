@@ -1,11 +1,11 @@
-"""Open the localhost task panel through macOS LaunchServices.
+"""Open the localhost quota dashboard through macOS LaunchServices.
 
 主线程纪律：菜单栏进程的任何 UI 回调都跑在 Cocoa 主线程，阻塞即整个 App
 "卡住"。同时 `open` 的失败绝不允许静默——必须监听退出码并回报。
 
 - open_url_async  — GUI 备选路径。Popen 立即返回；后台线程等子进程退出，
                     把 rc/stderr 记日志并回调 on_result（菜单栏据此弹兜底提示）。
-                    （GUI 首选路径是 menubar 里的 NSWorkspace 原生打开。）
+                    （菜单栏使用 NSWorkspace 原生打开。）
 - open_panel_url  — CLI 专用（终端里等结果没问题）。等待 `open` 退出码，
                     失败再退回 webbrowser（macOS 上走 osascript/Apple Events，
                     可能触发 TCC 授权弹窗——只允许 CLI 场景用）。

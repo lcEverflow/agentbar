@@ -1,4 +1,4 @@
-"""CLI entry: run the scheduler (menu bar / headless) + client subcommands."""
+"""Start AgentBar or read the running instance’s quota dashboard."""
 
 from __future__ import annotations
 
@@ -18,10 +18,9 @@ from urllib.parse import urlencode
 from . import __version__
 from .browser import open_panel_url
 from .config import Settings, load_settings
-from .models import EFFORTS, PROFILES
-from .scheduler import Scheduler
+from .quota import QuotaMonitor
 from .server import ApiServer
-from .store import StateStore
+from .store import RuntimeStore
 
 
 def _setup_logging(settings: Settings) -> None:
@@ -49,7 +48,7 @@ def _setup_logging(settings: Settings) -> None:
 
 
 def _endpoint(settings: Settings) -> tuple[str, str]:
-    store = StateStore(settings.state_dir)
+    store = RuntimeStore(settings.state_dir)
     rt = store.read_runtime()
     port = rt["port"] if rt else settings.port
     return f"http://127.0.0.1:{port}", settings.token
@@ -72,7 +71,7 @@ def _request(settings: Settings, method: str, path: str, body: dict | None = Non
         except Exception:
             return {"ok": False, "error": f"HTTP {e.code}"}
     except (urllib.error.URLError, OSError):
-        print("错误：连不上调度器。请先启动：agentbar run", file=sys.stderr)
+        print("无法连接 AgentBar，请先运行 agentbar run", file=sys.stderr)
         sys.exit(2)
 
 
@@ -88,24 +87,19 @@ def _instance_alive(settings: Settings) -> bool:
 # ---------------- subcommands ----------------
 
 
-def _cleanup_runtime(core, server, store, app=None) -> None:
-    """Run every shutdown stage even if an earlier one fails."""
-    first_error: Exception | None = None
+def _cleanup_runtime(monitor, server, store, app=None) -> None:
     actions = []
     if app is not None:
-        begin_shutdown = getattr(app, "begin_shutdown", None)
-        if callable(begin_shutdown):
-            actions.append(("menu actions", begin_shutdown))
-    actions.append(("HTTP server", server.stop))
+        app.begin_shutdown()
+    if server is not None:
+        actions.append(("HTTP server", server.stop))
     if app is not None:
-        actions.extend([
-            ("public tunnel", app.tunnel.stop),
-            ("provider login", app.close_active_provider_logins),
-        ])
+        actions.append(("provider login", app.close_active_provider_logins))
     actions.extend([
-        ("scheduler", core.shutdown),
+        ("quota monitor", monitor.stop),
         ("runtime file", store.clear_runtime),
     ])
+    first_error = None
     for label, action in actions:
         try:
             action()
@@ -117,149 +111,70 @@ def _cleanup_runtime(core, server, store, app=None) -> None:
         raise first_error
 
 
-def cmd_run(args, settings: Settings, *, instance_checked: bool = False) -> int:
-    # 先应用端口覆盖再查重：实例身份 = state dir + 端口，
-    # 否则 --port/--state-dir 启动的独立实例会被别的实例误判为"已在运行"
+def cmd_run(args, settings: Settings) -> int:
     if args.port is not None:
         settings.port = args.port
-    if not instance_checked and _instance_alive(settings):
-        print("AgentBar 已在运行（用 `agentbar open` 打开面板，或先退出旧实例）")
-        return 2
     _setup_logging(settings)
-    store = StateStore(settings.state_dir)
-    core = Scheduler(settings, store)
-    server = None
-    stop_evt = threading.Event()
+    store = RuntimeStore(settings.state_dir)
+    monitor = QuotaMonitor(settings)
+    stop_event = threading.Event()
+    server = app = None
 
-    def _graceful(*_):
-        stop_evt.set()
+    def request_stop(*_):
+        stop_event.set()
 
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
     try:
-        # Install termination admission before starting any thread/listener.
-        # Otherwise SIGTERM in the startup window takes the default hard-exit
-        # path and can strand a freshly dispatched CLI child.
-        signal.signal(signal.SIGTERM, _graceful)
-        signal.signal(signal.SIGINT, _graceful)
-        server = ApiServer(core, settings)
+        server = ApiServer(monitor, settings)
         server.start()
-        core.start()
+        monitor.start_background()
         store.write_runtime(server.port)
-    except Exception:
-        try:
-            if server is not None:
-                _cleanup_runtime(core, server, store)
-            else:
-                # ApiServer construction itself may fail after a stale runtime
-                # file was left behind. Scheduler has not started, but shutdown
-                # is safe.
-                try:
-                    core.shutdown()
-                finally:
-                    store.clear_runtime()
-        except Exception:
-            # Cleanup failures are already logged; preserve the startup failure
-            # that explains why this rollback was necessary.
-            pass
-        raise
+        if stop_event.is_set():
+            return 0
+        print(f"AgentBar v{__version__} 额度面板 {server.url()}", flush=True)
+        if args.headless:
+            stop_event.wait()
+            return 0
 
-    if stop_evt.is_set():
-        _cleanup_runtime(core, server, store)
-        return 0
+        from .menubar import AgentBarApp
 
-    try:
-        print(f"AgentBar v{__version__} 已启动")
-        print(f"  状态目录: {settings.state_dir}")
-        # 启动输出会被 launchd 持久化，绝不打印访问令牌。
-        print(f"  任务面板: {server.url()}")
-        print(f"  模式:     {'headless' if args.headless else 'menu bar'}")
-    except Exception:
-        try:
-            _cleanup_runtime(core, server, store)
-        except Exception:
-            pass
-        raise
+        app = AgentBarApp(monitor, settings, server, request_stop)
 
-    if args.headless:
-        try:
-            while not stop_evt.wait(0.5):
-                pass
-        finally:
-            _cleanup_runtime(core, server, store)
-        return 0
+        def watch_stop():
+            stop_event.wait()
+            try:
+                _cleanup_runtime(monitor, server, store, app)
+            finally:
+                app.stop_from_thread()
 
-    # menu bar 模式：AppKit 事件循环占主线程；信号在后台线程清理后停掉主循环
-    try:
-        from .menubar import AgentBarApp  # 延迟 import，headless/测试不依赖 pyobjc
-
-        app = AgentBarApp(core, settings, server)
-        server.hooks["dispatch"] = app.dispatch_async  # /api/debug/dispatch 通道
-    except Exception:
-        try:
-            _cleanup_runtime(core, server, store)
-        except Exception:
-            pass
-        raise
-
-    def _watch_signal():
-        stop_evt.wait()
-        try:
-            _cleanup_runtime(core, server, store, app)
-        finally:
-            app.stop_from_thread()
-
-    try:
-        threading.Thread(target=_watch_signal, daemon=True).start()
+        threading.Thread(target=watch_stop, name="agentbar-stop", daemon=True).start()
         app.run()
     finally:
-        # Normal menu quit cleans up before terminating AppKit; this also covers
-        # an unexpected event-loop return. All component stops are idempotent.
-        _cleanup_runtime(core, server, store, app)
+        _cleanup_runtime(monitor, server, store, app)
     return 0
-
-
-def cmd_add(args, settings: Settings) -> int:
-    body = {
-        "prompt": " ".join(args.prompt),
-        "tool": args.tool,
-        "cwd": args.cwd,
-        "title": args.title,
-        "profile": args.profile,
-        "model": args.model,
-        "effort": args.effort,
-    }
-    resp = _request(settings, "POST", "/api/tasks", body)
-    if not resp.get("ok"):
-        print(f"添加失败: {resp.get('error')}", file=sys.stderr)
-        return 1
-    t = resp["task"]
-    choice = f"model={t.get('model') or 'default'}, effort={t.get('effort') or 'default'}"
-    print(f"已入队 [{t['id']}] {t['title']}  (tool={t['tool']}, profile={t['profile']}, {choice})")
-    return 0
-
-
-_STATE_ICON = {
-    "queued": "·", "running": "▶", "succeeded": "✔", "failed": "✘",
-    "waiting_quota": "⏳", "paused": "⏸", "cancelled": "⊘",
-}
 
 
 def cmd_status(args, settings: Settings) -> int:
-    s = _request(settings, "GET", "/api/state")
-    if not s.get("ok"):
-        print(f"错误: {s.get('error')}", file=sys.stderr)
+    state = _request(settings, "GET", "/api/state")
+    if not state.get("ok"):
+        print(state.get("error") or "无法读取额度", file=sys.stderr)
         return 1
-    print(f"状态: {s['status']}   排队 {s['queued']}  等额度 {s['waiting_quota']}"
-          f"  运行中 {len(s['running_titles'])}")
-    for name, qi in s["quota"].items():
-        print(f"  {name}: {qi['detail']} (来源: {qi['source']})")
-    print()
-    for t in s["tasks"][-20:]:
-        icon = _STATE_ICON.get(t["state"], "?")
-        line = f"  {icon} [{t['id']}] {t['state']:<13} {t['tool']:<6} {t['title']}"
-        if t.get("state_reason"):
-            line += f"  — {t['state_reason']}"
-        print(line)
+    if args.json:
+        print(json.dumps(state["quota"], ensure_ascii=False, indent=2))
+    elif not state["quota"]:
+        print("尚未启用额度来源。运行 agentbar open 配置账号。")
+    else:
+        for name, status in state["quota"].items():
+            label = status.get("label") or name
+            print(f"{label}  {status['detail']}")
     return 0
+
+
+def cmd_refresh(args, settings: Settings) -> int:
+    response = _request(settings, "POST", "/api/quota/refresh", {"tool": args.source})
+    print(response.get("message") or response.get("error"))
+    return 0 if response.get("ok") else 1
 
 
 def cmd_open(args, settings: Settings) -> int:
@@ -277,86 +192,39 @@ def cmd_open(args, settings: Settings) -> int:
             )
             return 1
     else:
-        print("（调度器未运行，先执行 agentbar run）")
-    return 0
-
-
-def cmd_pause(args, settings: Settings) -> int:
-    _request(settings, "POST", "/api/pause-all")
-    print("已暂停全部任务派发")
-    return 0
-
-
-def cmd_resume(args, settings: Settings) -> int:
-    _request(settings, "POST", "/api/resume-all")
-    print("已恢复任务派发")
-    return 0
-
-
-def cmd_cancel(args, settings: Settings) -> int:
-    resp = _request(settings, "POST", f"/api/tasks/{args.task_id}/cancel")
-    print(resp.get("message") or resp.get("error"))
-    return 0 if resp.get("ok") else 1
-
-
-def cmd_log(args, settings: Settings) -> int:
-    resp = _request(settings, "GET", f"/api/tasks/{args.task_id}/log")
-    print(resp.get("log") or "(空)")
+        print("AgentBar 未运行，请先执行 agentbar run", file=sys.stderr)
+        return 1
     return 0
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(
-        prog="agentbar", description="macOS 状态栏 AI Agent 调度器"
-    )
-    p.add_argument("--state-dir", help="状态目录（默认 ~/.agentbar，或环境变量 AGENTBAR_STATE_DIR）")
-    p.add_argument("--version", action="version", version=f"agentbar {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    parser = argparse.ArgumentParser(prog="agentbar", description="macOS 菜单栏额度监控")
+    parser.add_argument("--state-dir", help="状态目录（默认 ~/.agentbar）")
+    parser.add_argument("--version", action="version", version=f"agentbar {__version__}")
+    commands = parser.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("run", help="启动调度器（默认带菜单栏）")
-    sp.add_argument("--headless", action="store_true", help="无菜单栏模式（服务器/调试）")
-    sp.add_argument("--port", type=int, help="API 端口（默认取配置）")
-    sp.set_defaults(fn=cmd_run)
+    run = commands.add_parser("run", help="启动 AgentBar")
+    run.add_argument("--headless", action="store_true", help="只启动 Web 额度面板")
+    run.add_argument("--port", type=int, help="覆盖面板端口")
+    run.set_defaults(fn=cmd_run)
+    status = commands.add_parser("status", help="查看各账号额度")
+    status.add_argument("--json", action="store_true", help="输出 JSON")
+    status.set_defaults(fn=cmd_status)
+    refresh = commands.add_parser("refresh", help="刷新额度")
+    refresh.add_argument("source", nargs="?", help="额度来源 ID，省略时刷新全部")
+    refresh.set_defaults(fn=cmd_refresh)
+    commands.add_parser("open", help="打开本机额度面板").set_defaults(fn=cmd_open)
 
-    sp = sub.add_parser("add", help="添加任务")
-    sp.add_argument("--tool", default="claude", help="claude | codex（默认 claude）")
-    sp.add_argument("--cwd", default=os.getcwd(), help="工作目录（默认当前目录）")
-    sp.add_argument("--profile", default="edits", choices=PROFILES)
-    sp.add_argument("--model", help="模型 ID；不填时使用对应 CLI 默认模型")
-    sp.add_argument("--effort", choices=EFFORTS, help="推理强度；不填时使用 CLI 默认")
-    sp.add_argument("--title", default=None)
-    sp.add_argument("prompt", nargs="+", help="任务 prompt")
-    sp.set_defaults(fn=cmd_add)
-
-    for name, fn, help_ in (
-        ("status", cmd_status, "查看调度器状态与任务列表"),
-        ("open", cmd_open, "打开任务面板（带令牌）"),
-        ("pause", cmd_pause, "暂停全部"),
-        ("resume", cmd_resume, "恢复全部"),
-    ):
-        sp = sub.add_parser(name, help=help_)
-        sp.set_defaults(fn=fn)
-
-    sp = sub.add_parser("cancel", help="取消任务")
-    sp.add_argument("task_id")
-    sp.set_defaults(fn=cmd_cancel)
-
-    sp = sub.add_parser("log", help="查看任务日志")
-    sp.add_argument("task_id")
-    sp.set_defaults(fn=cmd_log)
-
-    args = p.parse_args(argv)
+    args = parser.parse_args(argv)
     state_dir = Path(args.state_dir) if args.state_dir else None
-    # Client commands must retain the token understood by an older process that
-    # is still running. Secure schema/token migration belongs to the next server
-    # start, not to `status`, `open`, or another read/write client invocation.
-    provisional = load_settings(state_dir, migrate=False)
+    settings = load_settings(state_dir, migrate=False)
     if args.cmd == "run":
         if args.port is not None:
-            provisional.port = args.port
-        if _instance_alive(provisional):
-            print("AgentBar 已在运行（用 `agentbar open` 打开面板，或先退出旧实例）")
+            if not 0 <= args.port <= 65_535:
+                parser.error("--port 必须介于 0 与 65535 之间")
+            settings.port = args.port
+        if _instance_alive(settings):
+            print("AgentBar 已在运行。运行 agentbar open 打开面板。", file=sys.stderr)
             sys.exit(2)
-        settings = load_settings(state_dir, migrate=True)
-        sys.exit(cmd_run(args, settings, instance_checked=True) or 0)
-    sys.exit(args.fn(args, provisional) or 0)
+        settings = load_settings(state_dir)
+    sys.exit(args.fn(args, settings))

@@ -24,8 +24,13 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import __version__
+from .cli_runtime import tool_runtime as _tool_runtime
+from .codex_accounts import (
+    CODEX_STORAGE_ARGS, codex_account_env, codex_account_home, ensure_codex_home,
+)
 
 HTTP_TIMEOUT = 12
 _STATUS_CACHE_TTL_SECONDS = 30.0
@@ -68,6 +73,7 @@ class UsageSnapshot:
     limited: bool = False
     model: str | None = None
     available_models: list[str] = field(default_factory=list)
+    clear_previous: bool = False
 
     @property
     def primary(self) -> UsageWindow | None:
@@ -436,6 +442,7 @@ def _codex_app_server_session(
     binary: str = "",
     env: dict | None = None,
     include_rate_limits: bool,
+    cli_args: tuple[str, ...] = (),
 ) -> tuple[dict, dict | None]:
     """Run one bounded official App Server session and return sanitized RPC data."""
     started_at = time.monotonic()
@@ -449,7 +456,7 @@ def _codex_app_server_session(
     try:
         try:
             proc = subprocess.Popen(
-                [executable, "app-server", "--listen", "stdio://"],
+                [executable, *cli_args, "app-server", "--listen", "stdio://"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -661,20 +668,6 @@ def credential_status(
             _credential_status_condition.notify_all()
 
 
-def _tool_runtime(tool: str, settings=None) -> tuple[str, dict | None]:
-    if settings is None:
-        return "", None
-    try:
-        if tool == "claude":
-            from .adapters.claude import ClaudeAdapter as AdapterClass
-        else:
-            from .adapters.codex import CodexAdapter as AdapterClass
-        adapter = AdapterClass(settings)
-        binary = adapter.binary() or ""
-        return binary, adapter.build_env(dict(os.environ))
-    except (OSError, ValueError):
-        return "", dict(os.environ)
-
 
 # ================= Claude =================
 
@@ -717,8 +710,7 @@ class ClaudeUsageFetcher:
                 error=result.detail,
             )
         # Anthropic does not expose a supported third-party subscription quota
-        # API. Keep this source status-only; scheduling continues to rely on
-        # observed CLI limit events and local ccusage data.
+        # API. Keep this source status-only, with optional ccusage data.
         return UsageSnapshot(
             self.tool,
             windows=[],
@@ -741,12 +733,14 @@ class CodexUsageFetcher:
         env: dict | None = None,
         settings=None,
         status_cache_key: str = "codex",
+        home: Path | None = None,
     ):
         self.model = (model or "").strip()
         self.binary = (binary or "").strip()
         self.env = env
         self.settings = settings
         self.status_cache_key = status_cache_key
+        self.home = home
 
     def load_credentials(self) -> dict | None:
         binary, env = (
@@ -764,39 +758,52 @@ class CodexUsageFetcher:
             if self.settings is not None
             else (self.binary, self.env)
         )
+        options = {}
         try:
+            if self.home is not None:
+                ensure_codex_home(self.home)
+                env = codex_account_env(env if env is not None else dict(os.environ), self.home)
+                options["cli_args"] = CODEX_STORAGE_ARGS
             account_result, limits_result = _codex_app_server_session(
                 binary=binary,
                 env=env,
                 include_rate_limits=True,
+                **options,
             )
-        except _CodexAppServerError:
+        except (OSError, _CodexAppServerError):
             result = _CredentialResolution(
                 None,
                 "codex_app_server",
                 "unavailable",
-                "Codex App Server 额度能力不可用；将继续使用本地观测的限额事件",
+                "无法读取 Codex 额度，请检查 CLI、账号目录或网络后刷新",
             )
-            _remember_credential_status(self.status_cache_key, result)
+            if self.home is None:
+                _remember_credential_status(self.status_cache_key, result)
             return UsageSnapshot(
                 self.tool,
                 source="codex_app_server",
                 error=result.detail,
             )
         result = _codex_account_resolution(account_result)
-        _remember_credential_status(self.status_cache_key, result)
+        if self.home is None:
+            _remember_credential_status(self.status_cache_key, result)
         if not result.credentials:
             return UsageSnapshot(
                 self.tool,
                 source="codex_app_server",
-                error=result.detail,
+                error=(
+                    "此账号尚未登录，请在额度面板复制该账号的登录命令"
+                    if self.home is not None and result.status == "not_logged_in"
+                    else result.detail
+                ),
+                clear_previous=True,
             )
         if not isinstance(limits_result, dict):
             return UsageSnapshot(
                 self.tool,
                 plan=result.credentials.get("plan"),
                 source="codex_app_server",
-                error="Codex App Server 未返回额度；将继续使用本地观测的限额事件",
+                error="Codex App Server 未返回额度",
             )
         return self.parse(limits_result, plan=result.credentials.get("plan"))
 
@@ -955,8 +962,7 @@ class CodexUsageFetcher:
             windows=windows,
             plan=plan or data.get("plan_type"),
             source="codex_app_server",
-            # 保留 snapshot 级标记给旧 UI；调度决策应按 window.model
-            # 逐窗口判断，避免模型专属限额污染账户级窗口。
+            # 单独标记每个窗口，汇总状态也保留已触及的额度限制。
             limited=account_limited or selected_limited,
             model=selected_label,
             available_models=available,
@@ -1183,6 +1189,14 @@ def get_usage_fetchers(settings=None) -> dict[str, object]:
                 settings=settings,
                 status_cache_key=("codex" if not configured else f"codex\0{configured}"),
             )
+        for account_id, account in (getattr(settings, "codex_accounts", None) or {}).items():
+            if account["enabled"]:
+                fetchers[f"codex:{account_id}"] = CodexUsageFetcher(
+                    model=account["model"],
+                    binary=str((getattr(settings, "tool_paths", None) or {}).get("codex") or ""),
+                    settings=settings,
+                    home=codex_account_home(settings, account_id),
+                )
     providers = getattr(settings, "providers", None) or {}
     for name, cls in _CORP_FETCHERS.items():
         cfg = providers.get(name) or {}

@@ -87,11 +87,11 @@ def _button(title, x, y, w, target, selector, h=27):
 
 class ProviderSettingsWindowController(NSObject):
 
-    def initWithCore_settings_(self, core, settings):
+    def initWithMonitor_settings_(self, monitor, settings):
         self = objc.super(ProviderSettingsWindowController, self).init()
         if self is None:
             return None
-        self.core = core
+        self.monitor = monitor
         self.settings = settings
         self.window = None
         self._enabled = {}
@@ -205,7 +205,7 @@ class ProviderSettingsWindowController(NSObject):
             self._source_model[source] = model
         else:
             view.addSubview_(_label(
-                "Anthropic 未提供第三方订阅额度接口；展示任务观测与 ccusage 数据。",
+                "使用 ccusage 可查看本机 Claude Code 消耗。",
                 PAD, y + 41, W - 2 * PAD, 18, dim=True,
             ))
 
@@ -279,6 +279,7 @@ class ProviderSettingsWindowController(NSObject):
         # under the same lock.
         with self.settings._lock:
             title_provider = self.settings.title_provider
+            accounts = dict(self.settings.codex_accounts)
             usage_auto_refresh = self.settings.usage_auto_refresh
             quota_sources = {
                 source: dict((self.settings.quota_sources or {}).get(source) or {})
@@ -288,7 +289,13 @@ class ProviderSettingsWindowController(NSObject):
                 provider: dict((self.settings.providers or {}).get(provider) or {})
                 for provider in _PROVIDERS
             }
-        title_values = [value for _, value in _TITLE_OPTIONS]
+        self._title_options = (
+            *_TITLE_OPTIONS,
+            *((f"Codex · {entry['name']}", f"codex:{key}") for key, entry in accounts.items()),
+        )
+        self.title_popup.removeAllItems()
+        self.title_popup.addItemsWithTitles_([f"标题：{name}" for name, _ in self._title_options])
+        title_values = [value for _, value in self._title_options]
         try:
             self.title_popup.selectItemAtIndex_(title_values.index(title_provider))
         except ValueError:
@@ -297,7 +304,7 @@ class ProviderSettingsWindowController(NSObject):
         self.auto_refresh_check.setState_(1 if usage_auto_refresh else 0)
         try:
             available_limit_ids = (
-                ((self.core.snapshot().get("quota") or {}).get("codex") or {}).get(
+                ((self.monitor.snapshot().get("quota") or {}).get("codex") or {}).get(
                     "available_models"
                 ) or []
             )
@@ -348,7 +355,7 @@ class ProviderSettingsWindowController(NSObject):
     @objc.python_method
     def _credential_detector(self):
         """Use an injected monitor detector in tests, otherwise the safe resolver."""
-        return getattr(self.core.quota, "credential_status", credential_status)
+        return getattr(self.monitor, "credential_status", credential_status)
 
     @objc.python_method
     def _start_credential_check(
@@ -380,7 +387,7 @@ class ProviderSettingsWindowController(NSObject):
                 }
             refreshed = False
             if refresh and bool(result.get("available")):
-                self.core.quota.reload_fetchers(refresh=False)
+                self.monitor.reload_fetchers(refresh=False)
                 with self.settings._lock:
                     enabled = bool(
                         ((self.settings.quota_sources or {}).get(source) or {}).get(
@@ -388,7 +395,7 @@ class ProviderSettingsWindowController(NSObject):
                         )
                     )
                 if enabled:
-                    self.core.quota.refresh_now(source)
+                    self.monitor.refresh_now(source)
                     refreshed = True
             AppHelper.callAfter(
                 self._finish_credential_check,
@@ -611,8 +618,8 @@ class ProviderSettingsWindowController(NSObject):
             self._reload_controls()
             self._alert("Cookie 保存失败", "配置文件写入失败，原设置未更改。")
             return
-        self.core.quota.reload_fetchers(refresh=False)
-        self.core.quota.refresh_now(provider)
+        self.monitor.reload_fetchers(refresh=False)
+        self.monitor.refresh_now(provider)
         self._reload_controls()
         self._message.setStringValue_(
             f"{_NAMES[provider]}：已从 {imported.source} 导入 {imported.count} 个 Cookie，并触发刷新"
@@ -659,8 +666,8 @@ class ProviderSettingsWindowController(NSObject):
 
         title_index = self.title_popup.indexOfSelectedItem()
         selected_title = (
-            _TITLE_OPTIONS[title_index][1]
-            if 0 <= title_index < len(_TITLE_OPTIONS)
+            self._title_options[title_index][1]
+            if 0 <= title_index < len(self._title_options)
             else None
         )
         selected_auto_refresh = bool(self.auto_refresh_check.state())
@@ -716,7 +723,10 @@ class ProviderSettingsWindowController(NSObject):
                         if update["cookie"]:
                             cfg["cookie"] = update["cookie"]
 
-                    if selected_title is not None:
+                    if selected_title is not None and (
+                        not selected_title.startswith("codex:")
+                        or selected_title.removeprefix("codex:") in self.settings.codex_accounts
+                    ):
                         self.settings.title_provider = selected_title
                     self.settings.usage_auto_refresh = selected_auto_refresh
                     save_settings(self.settings)
@@ -789,10 +799,10 @@ class ProviderSettingsWindowController(NSObject):
 
         def apply_runtime_change():
             try:
-                self.core.quota.reload_fetchers(refresh=False)
+                self.monitor.reload_fetchers(refresh=False)
                 refreshed = []
                 for tool in ready_tools:
-                    self.core.quota.refresh_now(tool)
+                    self.monitor.refresh_now(tool)
                     refreshed.append(_NAMES[tool])
                 error = ""
             except Exception:
@@ -852,7 +862,7 @@ class ProviderSettingsWindowController(NSObject):
             self._reload_controls()
             self._alert("无法清空 Cookie", "配置文件写入失败，原设置未更改。")
             return
-        self.core.quota.reload_fetchers(refresh=False)
+        self.monitor.reload_fetchers(refresh=False)
         self._reload_controls()
         self._message.setStringValue_(f"{_NAMES[provider]} Cookie 已清空并停用。")
 

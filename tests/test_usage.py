@@ -184,7 +184,7 @@ def test_codex_app_server_timeout_kills_process_group(tmp_path, monkeypatch):
     snap = CodexUsageFetcher(binary=str(cli)).fetch()
 
     assert time.monotonic() - started < 3
-    assert "不可用" in snap.error
+    assert "无法读取 Codex 额度" in snap.error
     pid = int(pid_file.read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
@@ -211,7 +211,7 @@ def test_codex_app_server_rejects_oversized_or_server_request_output(
     snap = CodexUsageFetcher(binary=str(cli)).fetch()
 
     assert snap.windows == []
-    assert "不可用" in snap.error
+    assert "无法读取 Codex 额度" in snap.error
 
 
 def test_codex_app_server_fails_closed_on_server_request(tmp_path):
@@ -235,7 +235,7 @@ def test_codex_app_server_fails_closed_on_server_request(tmp_path):
 
     assert time.monotonic() - started < 2
     assert snap.windows == []
-    assert "不可用" in snap.error
+    assert "无法读取 Codex 额度" in snap.error
     assert "must-not-be-retained" not in snap.error
 
 
@@ -440,3 +440,67 @@ def test_subscription_fetchers_require_only_explicit_enablement(tmp_path):
     settings.quota_sources["claude"]["enabled"] = False
     settings.quota_sources["codex"]["enabled"] = False
     assert get_usage_fetchers(settings) == {}
+
+
+def test_multiple_codex_homes_query_their_own_cli_sessions(tmp_path, monkeypatch):
+    from agentbar.codex_accounts import codex_account_home
+    from agentbar.quota import QuotaMonitor
+
+    work = "0123456789abcdef"
+    personal = "fedcba9876543210"
+    default_home = tmp_path / "default-codex"
+    default_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(default_home))
+    monkeypatch.setenv("OPENAI_API_KEY", "parent-terminal-secret")
+    executable = _make_cli(tmp_path, "codex", """
+        import json, os, pathlib, sys
+        home = pathlib.Path(os.environ["CODEX_HOME"])
+        values = {"default-codex": 5, "0123456789abcdef": 29, "fedcba9876543210": 78}
+        if home.name != "default-codex":
+            assert "OPENAI_API_KEY" not in os.environ
+            assert 'cli_auth_credentials_store="file"' in sys.argv
+        elif 'cli_auth_credentials_store="file"' in sys.argv:
+            raise AssertionError("default account must keep its existing auth store")
+        for line in sys.stdin:
+            message = json.loads(line)
+            method = message.get("method")
+            if method == "initialized":
+                continue
+            result = {}
+            if method == "account/read":
+                result = {"account": {"type": "chatgpt", "planType": "plus", "email": "private@example.test"}}
+                if (home / "logged-out").exists():
+                    result = {"account": None}
+            elif method == "account/rateLimits/read":
+                result = {"rateLimits": {
+                    "limitId": "codex",
+                    "primary": {"usedPercent": values[home.name], "windowDurationMins": 300, "resetsAt": 1800000000},
+                    "secondary": {"usedPercent": values[home.name] + 1, "windowDurationMins": 10080, "resetsAt": 1800100000},
+                }}
+            print(json.dumps({"id": message["id"], "result": result}), flush=True)
+    """)
+    settings = Settings(
+        state_dir=tmp_path,
+        tool_paths={"codex": str(executable)},
+        codex_accounts={
+            work: {"enabled": True, "name": "工作", "model": ""},
+            personal: {"enabled": True, "name": "个人", "model": ""},
+        },
+    )
+    settings.quota_sources["codex"]["enabled"] = True
+    monitor = QuotaMonitor(settings)
+    monitor._refresh_all()
+    quota = monitor.snapshot()["quota"]
+    assert {
+        source: [window["used_percent"] for window in status["windows"]]
+        for source, status in quota.items()
+    } == {"codex": [5, 6], f"codex:{work}": [29, 30], f"codex:{personal}": [78, 79]}
+    assert quota[f"codex:{work}"]["windows"][1]["resets_at"] == 1800100000
+    assert "private@example.test" not in json.dumps(quota)
+
+    (codex_account_home(settings, work) / "logged-out").touch()
+    monitor._refresh_all({f"codex:{work}"})
+    quota = monitor.snapshot()["quota"]
+    assert quota[f"codex:{work}"]["windows"] == []
+    assert "尚未登录" in quota[f"codex:{work}"]["error"]
+    assert quota[f"codex:{personal}"]["windows"][0]["used_percent"] == 78

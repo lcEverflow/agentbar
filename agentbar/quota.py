@@ -1,20 +1,10 @@
-"""Quota status — honest, layered; never fabricated.
-
-数据优先级（来源在 UI 明确标注，取不到就降级，绝不编造）：
-  1. CLI source  — 用户启用后自动检测 Claude Code 登录态，并通过 Codex
-                   App Server 的账户接口读取其可用额度；
-                   默认仅启动、保存设置或手动点击时请求，周期刷新需主动开启
-  2. observed    — 调度器观测事实：真实任务的限流失败（ground truth，优先于 API 展示）
-  3. ccusage     — 本机装了 ccusage 时补充 5h 窗口成本
-  4. unknown     — 都取不到，如实显示未知
-"""
+"""Background refresh and last-known status for configured quota sources."""
 
 from __future__ import annotations
 
 import json
 import logging
 import math
-import re
 import shutil
 import subprocess
 import threading
@@ -38,7 +28,7 @@ class QuotaStatus:
     tool: str
     state: str          # "ok" | "limited" | "unknown"
     detail: str
-    source: str         # fetcher source | "observed" | "ccusage" | "none" 或组合
+    source: str
     reset_at: float | None = None
     windows: list = field(default_factory=list)   # [{label, used_percent, resets_at}]
     plan: str | None = None
@@ -87,8 +77,6 @@ class QuotaMonitor:
     def __init__(self, settings: Settings):
         self.settings = settings
         self._lock = threading.Lock()
-        # {tool: {"last_success_at": float, "last_quota_at": float, "reset_at": float}}
-        self._obs: dict[str, dict] = {}
         # _usage 只保存最后一次成功结果；刷新错误单独保存，不能用一次临时
         # 网络失败覆盖仍在有效期内的 last-good 数据。
         self._usage: dict[str, UsageSnapshot] = {}
@@ -115,11 +103,6 @@ class QuotaMonitor:
         with self._lock:
             return list(self._fetchers)
 
-    def observed_tools(self) -> list[str]:
-        """已有任务成功/限额观测的工具（无需配置上游额度来源）。"""
-        with self._lock:
-            return list(self._obs)
-
     @staticmethod
     def _fetcher_signature(fetcher: object) -> tuple:
         """Configuration identity without depending on a fetcher's implementation.
@@ -128,7 +111,7 @@ class QuotaMonitor:
         fields. Unknown/testing fetchers fall back to object identity so replacing
         one is conservatively treated as a real configuration change.
         """
-        names = ("binary", "model", "cookie", "unit", "refresh_seconds")
+        names = ("binary", "home", "model", "cookie", "unit", "refresh_seconds")
         values = tuple((name, getattr(fetcher, name)) for name in names if hasattr(fetcher, name))
         return (type(fetcher), values if values else id(fetcher))
 
@@ -142,10 +125,8 @@ class QuotaMonitor:
         # lock. Never build fetchers from another thread's uncommitted revision:
         # if that save later rolls back, the monitor could otherwise keep using a
         # credential/model that the UI reported as not saved.
-        with self.settings._lock:
+        with self.settings._lock, self._lock:
             rebuilt = get_usage_fetchers(self.settings)
-        wake = False
-        with self._lock:
             previous = self._fetchers
             all_tools = set(previous) | set(rebuilt)
             changed = {
@@ -185,84 +166,10 @@ class QuotaMonitor:
         if wake:
             self._refresh_evt.set()
 
-    # ---------- persistence (由 scheduler 存进 state.json) ----------
-
-    def load(self, data: dict) -> None:
-        cleaned: dict[str, dict] = {}
-        if isinstance(data, dict):
-            for tool, raw in data.items():
-                if not isinstance(tool, str) or not isinstance(raw, dict):
-                    continue
-                entry = {}
-                for key in ("last_success_at", "last_quota_at", "reset_at"):
-                    value = raw.get(key)
-                    if isinstance(value, bool) or not isinstance(value, (int, float)):
-                        continue
-                    parsed = float(value)
-                    if math.isfinite(parsed) and parsed >= 0:
-                        entry[key] = parsed
-                if entry:
-                    cleaned[tool] = entry
-        with self._lock:
-            self._obs = cleaned
-
-    def dump(self) -> dict:
-        with self._lock:
-            return dict(self._obs)
-
-    # ---------- observations（真实任务结果，ground truth） ----------
-
-    def record_success(self, tool: str) -> None:
-        with self._lock:
-            o = self._obs.setdefault(tool, {})
-            o["last_success_at"] = time.time()
-            o.pop("reset_at", None)
-
-    def record_quota(self, tool: str, reset_at: float | None) -> None:
-        with self._lock:
-            o = self._obs.setdefault(tool, {})
-            o["last_quota_at"] = time.time()
-            if reset_at:
-                o["reset_at"] = reset_at
-
-    # ---------- cooldown（调度器据此暂缓派发该工具的任务） ----------
-
-    @staticmethod
-    def _same_model(configured: str | None, task_model: str | None) -> bool:
-        if not configured:
-            return True  # 账户级额度适用于该工具的全部模型
-        if not task_model:
-            return False # 任务用 CLI 默认模型，无法证明它命中已选专属额度
-        left = re.sub(r"[^a-z0-9]+", "", configured.casefold())
-        right = re.sub(r"[^a-z0-9]+", "", task_model.casefold())
-        return bool(left and right and (left == right or left in right or right in left))
-
-    def cooldown_until(self, tool: str, model: str | None = None) -> float | None:
-        now = time.time()
-        candidates: list[float] = []
-        with self._lock:
-            o = self._obs.get(tool) or {}
-            snap = self._usage.get(tool)
-        lq, ls = o.get("last_quota_at") or 0, o.get("last_success_at") or 0
-        if lq > ls and o.get("reset_at"):
-            candidates.append(o["reset_at"])
-        # 额度来源显示某窗口已打满 → 主动冷却到重置时间（不用真跑一次失败）
-        if snap and not snap.error and now - snap.fetched_at < USAGE_STALE_SECONDS:
-            for w in snap.windows:
-                # 一个 snapshot 可能同时含账户通用窗口和多个模型专属窗口。
-                # 必须逐窗口匹配，不能用 UI 所选的 snapshot.model 把通用窗口一并过滤。
-                if not self._same_model(w.model, model):
-                    continue
-                if (w.limited or w.used_percent >= 99.9) and w.resets_at and w.resets_at > now:
-                    candidates.append(w.resets_at)
-        future = [c for c in candidates if c > now]
-        return max(future) if future else None
-
     # ---------- status ----------
 
     def status(self, tool: str) -> QuotaStatus:
         with self._lock:
-            o = dict(self._obs.get(tool) or {})
             snap = self._usage.get(tool)
             refresh_error = self._usage_errors.get(tool)
             cc = dict(self._ccusage) if (self._ccusage and tool == "claude") else None
@@ -271,9 +178,6 @@ class QuotaMonitor:
         if snap and snap.error:
             refresh_error, snap = snap, None
         now = time.time()
-        lq, ls, obs_reset = o.get("last_quota_at"), o.get("last_success_at"), o.get("reset_at")
-        observed_limited = bool(lq and (not ls or lq > ls))
-
         st: QuotaStatus
         if snap and not snap.error and snap.windows and now - snap.fetched_at < USAGE_STALE_SECONDS:
             parts = []
@@ -284,28 +188,16 @@ class QuotaMonitor:
                     seg += f"（{_clock_day(w.resets_at)} 重置）"
                     worst_reset = max(worst_reset or 0, w.resets_at)
                 parts.append(seg)
-            # snapshot.limited 只保留给旧 fetcher / 展示兼容；新 fetcher 在窗口
-            # 上标注 limited，供模型级 cooldown 精确判定。
-            limited = observed_limited or snap.limited or any(
+            limited = snap.limited or any(
                 w.limited or w.used_percent >= 99.9 for w in snap.windows
             )
             st = QuotaStatus(
                 tool,
                 "limited" if limited else "ok",
                 " · ".join(parts),
-                (snap.source or "quota_source")
-                + ("+observed" if observed_limited else ""),
-                reset_at=worst_reset or (obs_reset if observed_limited else None),
+                snap.source or "quota_source",
+                reset_at=worst_reset,
             )
-        elif observed_limited:
-            if obs_reset and obs_reset > now:
-                st = QuotaStatus(tool, "limited", f"额度受限，约 {_clock_day(obs_reset)} 恢复",
-                                 "observed", obs_reset)
-            else:
-                st = QuotaStatus(tool, "limited", "额度受限（恢复时间未知，退避重试中）",
-                                 "observed")
-        elif ls:
-            st = QuotaStatus(tool, "ok", f"正常（{_clock_day(ls)} 有成功执行）", "observed")
         elif snap and not snap.error and snap.source == "claude_auth_status":
             # Claude exposes a supported non-sensitive CLI login-status command,
             # but no supported third-party subscription-usage endpoint. Preserve
@@ -314,7 +206,7 @@ class QuotaMonitor:
             st = QuotaStatus(
                 tool,
                 "unknown",
-                "Claude Code 已登录；订阅额度仅展示任务观测与 ccusage",
+                "Claude Code 已登录；可通过 ccusage 查看本机使用成本",
                 "claude_auth_status",
             )
         else:
@@ -329,7 +221,7 @@ class QuotaMonitor:
             st.stale = now - snap.fetched_at >= USAGE_STALE_SECONDS
             if st.stale and st.source == "none":
                 # Manual mode deliberately keeps the last-known windows visible,
-                # but expired data must never look current or drive cooldown.
+                # but expired data must never look current.
                 st.detail = "上次额度数据已过期，请手动刷新"
         metadata = snap or refresh_error
         if metadata and not snap:
@@ -342,11 +234,35 @@ class QuotaMonitor:
             if snap and snap.windows:
                 st.detail += f"；上次刷新失败：{refresh_error.error}"
             elif st.source == "none":
-                st.detail += f"；额度来源: {refresh_error.error}"
+                st.detail = refresh_error.error
+                st.source = refresh_error.source or "none"
         if cc:
             st.detail += f"；5h 已用 ${cc['cost']:.2f}（ccusage）"
             st.source += "+ccusage"
         return st
+
+    def snapshot(self) -> dict:
+        with self.settings._lock:
+            accounts = self.settings.codex_accounts
+            title_provider = self.settings.title_provider
+            labels = {
+                "codex": "Codex · 默认账号",
+                "claude": "Claude Code",
+                "mytoken": "MyToken",
+                "tokenverse": "Tokenverse",
+                **{f"codex:{key}": f"Codex · {entry['name']}" for key, entry in accounts.items()},
+            }
+            quota = {
+                name: {**self.status(name).to_dict(), "label": labels.get(name, name)}
+                for name in self.provider_tools()
+            }
+        with self._lock:
+            for name, status in quota.items():
+                status["refreshing"] = name in self._pending_refresh or (
+                    self._refreshing.get(name) is self._fetchers.get(name)
+                    and name in self._refreshing
+                )
+        return {"quota": quota, "title_provider": title_provider}
 
     # ---------- background refresh ----------
 
@@ -531,15 +447,17 @@ class QuotaMonitor:
                     break
                 try:
                     snap = fetcher.fetch()
-                except Exception as e:  # 任何异常都不能带崩后台线程
-                    log.warning("usage fetch %s failed: %s", tool, e)
-                    snap = UsageSnapshot(tool, source="quota_source", error=str(e))
+                except Exception:
+                    log.warning("usage fetch %s failed", tool)
+                    snap = UsageSnapshot(tool, source="quota_source", error="额度刷新失败，请重试")
                 if snap:
                     with self._lock:
                         # 配置切换/禁用时丢弃旧请求的迟到结果，避免把 A 模型数字误标为 B。
                         if self._fetchers.get(tool) is not fetcher:
                             continue
                         if snap.error:
+                            if snap.clear_previous:
+                                self._usage.pop(tool, None)
                             self._usage_errors[tool] = snap
                         else:
                             self._usage[tool] = snap
