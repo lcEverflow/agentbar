@@ -1,7 +1,6 @@
 import json
 import sys
 from types import SimpleNamespace
-import time
 
 import pytest
 
@@ -104,8 +103,8 @@ def test_cli_run_migrates_only_after_provisional_instance_check(
         lambda settings: calls.append(("check", settings.token)) or False,
     )
 
-    def fake_run(_args, settings, *, instance_checked=False):
-        calls.append(("run", settings.token, settings.lan_access, instance_checked))
+    def fake_run(_args, settings):
+        calls.append(("run", settings.token, settings.lan_access))
         return 0
 
     monkeypatch.setattr(cli, "cmd_run", fake_run)
@@ -115,7 +114,7 @@ def test_cli_run_migrates_only_after_provisional_instance_check(
     assert calls[0] == ("check", legacy["token"])
     assert calls[1][0] == "run"
     assert calls[1][1] != legacy["token"]
-    assert calls[1][2:] == (False, True)
+    assert calls[1][2:] == (False,)
 
 
 def test_cmd_run_startup_output_never_requests_tokenized_url(monkeypatch, tmp_path, capsys):
@@ -142,14 +141,14 @@ def test_cmd_run_startup_output_never_requests_tokenized_url(monkeypatch, tmp_pa
         def clear_runtime(self):
             shutdown_order.append("runtime")
 
-    class FakeCore:
-        def __init__(self, _settings, _store):
+    class FakeMonitor:
+        def __init__(self, _settings):
             pass
 
-        def start(self):
+        def start_background(self):
             pass
 
-        def shutdown(self):
+        def stop(self):
             shutdown_order.append("core")
 
     class FakeServer:
@@ -170,8 +169,8 @@ def test_cmd_run_startup_output_never_requests_tokenized_url(monkeypatch, tmp_pa
 
     monkeypatch.setattr(cli, "_instance_alive", lambda _settings: False)
     monkeypatch.setattr(cli, "_setup_logging", lambda _settings: None)
-    monkeypatch.setattr(cli, "StateStore", FakeStore)
-    monkeypatch.setattr(cli, "Scheduler", FakeCore)
+    monkeypatch.setattr(cli, "RuntimeStore", FakeStore)
+    monkeypatch.setattr(cli, "QuotaMonitor", FakeMonitor)
     monkeypatch.setattr(cli, "ApiServer", FakeServer)
     monkeypatch.setattr(cli.threading, "Event", FakeEvent)
     monkeypatch.setattr(cli.signal, "signal", lambda *_args: None)
@@ -202,16 +201,16 @@ def test_cmd_run_startup_failure_rolls_back_all_components(
         def clear_runtime(self):
             order.append("runtime-clear")
 
-    class FakeCore:
-        def __init__(self, _settings, _store):
+    class FakeMonitor:
+        def __init__(self, _settings):
             pass
 
-        def start(self):
+        def start_background(self):
             order.append("core-start")
             if failure_stage == "core":
                 raise RuntimeError("core start failed")
 
-        def shutdown(self):
+        def stop(self):
             order.append("core-shutdown")
 
     class FakeServer:
@@ -228,8 +227,8 @@ def test_cmd_run_startup_failure_rolls_back_all_components(
 
     monkeypatch.setattr(cli, "_instance_alive", lambda _settings: False)
     monkeypatch.setattr(cli, "_setup_logging", lambda _settings: None)
-    monkeypatch.setattr(cli, "StateStore", FakeStore)
-    monkeypatch.setattr(cli, "Scheduler", FakeCore)
+    monkeypatch.setattr(cli, "RuntimeStore", FakeStore)
+    monkeypatch.setattr(cli, "QuotaMonitor", FakeMonitor)
     monkeypatch.setattr(cli, "ApiServer", FakeServer)
     monkeypatch.setattr(cli.signal, "signal", lambda *_args: None)
 
@@ -260,15 +259,15 @@ def test_signal_during_startup_rolls_back_before_entering_event_loop(
         def clear_runtime(self):
             order.append("runtime-clear")
 
-    class FakeCore:
-        def __init__(self, _settings, _store):
+    class FakeMonitor:
+        def __init__(self, _settings):
             pass
 
-        def start(self):
+        def start_background(self):
             order.append("core-start")
             handlers[cli.signal.SIGTERM]()
 
-        def shutdown(self):
+        def stop(self):
             order.append("core-shutdown")
 
     class FakeServer:
@@ -285,8 +284,8 @@ def test_signal_during_startup_rolls_back_before_entering_event_loop(
 
     monkeypatch.setattr(cli, "_instance_alive", lambda _settings: False)
     monkeypatch.setattr(cli, "_setup_logging", lambda _settings: None)
-    monkeypatch.setattr(cli, "StateStore", FakeStore)
-    monkeypatch.setattr(cli, "Scheduler", FakeCore)
+    monkeypatch.setattr(cli, "RuntimeStore", FakeStore)
+    monkeypatch.setattr(cli, "QuotaMonitor", FakeMonitor)
     monkeypatch.setattr(cli, "ApiServer", FakeServer)
     monkeypatch.setattr(
         cli.signal,
@@ -304,7 +303,7 @@ def test_signal_during_startup_rolls_back_before_entering_event_loop(
     ]
 
 
-@pytest.mark.parametrize("failed", ["server", "tunnel", "logins", "core", "runtime"])
+@pytest.mark.parametrize("failed", ["server", "logins", "core", "runtime"])
 def test_cleanup_runtime_runs_every_stage_when_one_fails(failed):
     order = []
 
@@ -315,104 +314,15 @@ def test_cleanup_runtime_runs_every_stage_when_one_fails(failed):
                 raise OSError(f"{name} failed")
         return run
 
-    core = SimpleNamespace(shutdown=action("core"))
+    core = SimpleNamespace(stop=action("core"))
     server = SimpleNamespace(stop=action("server"))
     store = SimpleNamespace(clear_runtime=action("runtime"))
     app = SimpleNamespace(
-        tunnel=SimpleNamespace(stop=action("tunnel")),
+        begin_shutdown=lambda: None,
         close_active_provider_logins=action("logins"),
     )
 
     with pytest.raises(OSError, match=f"{failed} failed"):
         cli._cleanup_runtime(core, server, store, app)
 
-    assert order == ["server", "tunnel", "logins", "core", "runtime"]
-
-
-def test_menu_signal_shutdown_reclaims_tunnel_and_active_logins(
-    monkeypatch, tmp_path, capsys,
-):
-    order = []
-    handlers = {}
-
-    class FakeStore:
-        def __init__(self, _state_dir):
-            pass
-
-        def write_runtime(self, _port):
-            pass
-
-        def clear_runtime(self):
-            order.append("runtime")
-
-    class FakeCore:
-        def __init__(self, _settings, store):
-            self.store = store
-
-        def start(self):
-            pass
-
-        def shutdown(self):
-            order.append("core")
-
-    class FakeServer:
-        port = 8737
-
-        def __init__(self, _core, _settings):
-            self.hooks = {}
-
-        def start(self):
-            pass
-
-        def stop(self):
-            order.append("server")
-
-        def url(self, with_token=False):
-            return "http://127.0.0.1:8737/"
-
-    class FakeApp:
-        def __init__(self, _core, _settings, _server):
-            self.stopped = False
-            self.tunnel = SimpleNamespace(stop=lambda: order.append("tunnel"))
-
-        def dispatch_async(self, _action):
-            pass
-
-        def close_active_provider_logins(self):
-            order.append("logins")
-
-        def stop_from_thread(self):
-            order.append("app")
-            self.stopped = True
-
-        def run(self):
-            handlers[cli.signal.SIGTERM]()
-            deadline = time.monotonic() + 2
-            while not self.stopped and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert self.stopped
-
-    monkeypatch.setattr(cli, "_instance_alive", lambda _settings: False)
-    monkeypatch.setattr(cli, "_setup_logging", lambda _settings: None)
-    monkeypatch.setattr(cli, "StateStore", FakeStore)
-    monkeypatch.setattr(cli, "Scheduler", FakeCore)
-    monkeypatch.setattr(cli, "ApiServer", FakeServer)
-    monkeypatch.setattr(
-        cli.signal, "signal", lambda signal_number, callback: handlers.__setitem__(
-            signal_number, callback
-        )
-    )
-    # Linux CI intentionally has no PyObjC. Inject the delayed macOS frontend
-    # module so this cross-platform lifecycle test exercises cmd_run without
-    # importing the real AppKit implementation.
-    monkeypatch.setitem(
-        sys.modules, "agentbar.menubar", SimpleNamespace(AgentBarApp=FakeApp)
-    )
-
-    settings = SimpleNamespace(state_dir=tmp_path, port=8737, token="secret")
-    assert cli.cmd_run(SimpleNamespace(port=None, headless=False), settings) == 0
-    one_cleanup = ["server", "tunnel", "logins", "core", "runtime"]
-    # The watcher owns signal cleanup; the event-loop finally defensively calls
-    # the same idempotent component stops after AppKit returns.
-    assert order == one_cleanup + ["app"] + one_cleanup
-    assert "secret" not in capsys.readouterr().out
+    assert order == ["server", "logins", "core", "runtime"]

@@ -40,71 +40,7 @@ def test_claude_logged_in_status_is_honest_without_fabricated_usage(tmp_path):
     assert st.source == "claude_auth_status"
     assert st.windows == []
     assert st.plan == "pro"
-    assert "任务观测" in st.detail
-
-
-def test_limited_then_ok(tmp_path):
-    m = _m(tmp_path)
-    reset = time.time() + 600
-    m.record_quota("claude", reset)
-    st = m.status("claude")
-    assert st.state == "limited"
-    assert st.reset_at == reset
-    assert m.cooldown_until("claude") == reset
-
-    m.record_success("claude")
-    st = m.status("claude")
-    assert st.state == "ok"
-    assert m.cooldown_until("claude") is None
-
-
-def test_limited_no_reset_hint(tmp_path):
-    m = _m(tmp_path)
-    m.record_quota("codex", None)
-    st = m.status("codex")
-    assert st.state == "limited"
-    assert "退避" in st.detail
-
-
-def test_dump_load_roundtrip(tmp_path):
-    m = _m(tmp_path)
-    m.record_quota("claude", time.time() + 60)
-    data = m.dump()
-    m2 = _m(tmp_path)
-    m2.load(data)
-    assert m2.status("claude").state == "limited"
-
-
-def test_load_ignores_malformed_observations(tmp_path):
-    m = _m(tmp_path)
-
-    m.load({
-        "claude": "not-an-object",
-        "codex": {
-            "last_quota_at": "yesterday",
-            "last_success_at": 123,
-            "reset_at": float("inf"),
-        },
-        123: {"last_success_at": 456},
-    })
-
-    assert m.dump() == {"codex": {"last_success_at": 123.0}}
-    assert m.status("codex").state == "ok"
-    m.record_quota("claude", None)
-    assert m.status("claude").state == "limited"
-
-
-def test_task_observations_do_not_schedule_network_refresh(tmp_path):
-    m = _m(tmp_path)
-    fetcher = _CountingFetcher("claude")
-    m._fetchers = {"claude": fetcher}
-
-    m.record_quota("claude", time.time() + 60)
-    m.record_success("claude")
-
-    assert fetcher.calls == 0
-    assert m._pending_refresh == set()
-    assert not m._refresh_evt.is_set()
+    assert "ccusage" in st.detail
 
 
 def test_targeted_manual_refresh_is_coalesced(tmp_path):
@@ -623,7 +559,6 @@ def test_stale_manual_snapshot_remains_visible_but_is_explicitly_untrusted(tmp_p
     assert status.stale is True
     assert status.windows[0]["used_percent"] == 100
     assert "已过期" in status.detail
-    assert m.cooldown_until("codex", "gpt-5.4") is None
 
 
 def test_startup_reload_same_tool_fetches_new_generation_once(tmp_path, monkeypatch):
@@ -673,82 +608,3 @@ def test_startup_reload_same_tool_fetches_new_generation_once(tmp_path, monkeypa
     assert old.calls == 0
     assert new.calls == 1
     assert not m._thread.is_alive()
-
-
-def test_model_specific_usage_only_cools_matching_tasks(tmp_path):
-    m = _m(tmp_path)
-    reset = time.time() + 600
-    m._usage["codex"] = UsageSnapshot(
-        "codex",
-        windows=[UsageWindow("7d", 100, reset, model="GPT-5.3-Codex-Spark")],
-        source="test",
-        # Snapshot.model describes the manually selected display bucket. The
-        # cooldown scope comes from each window instead.
-        model="GPT-5.3-Codex-Spark",
-    )
-
-    assert m.cooldown_until("codex", "gpt-5.3-codex-spark") == reset
-    assert m.cooldown_until("codex", "gpt-5.4") is None
-    assert m.cooldown_until("codex", None) is None
-
-
-def test_generic_usage_window_cools_every_task_model(tmp_path):
-    m = _m(tmp_path)
-    reset = time.time() + 600
-    m._usage["codex"] = UsageSnapshot(
-        "codex",
-        windows=[UsageWindow("5h", 100, reset, model=None)],
-        source="test",
-        model="GPT-5.3-Codex-Spark",
-    )
-
-    assert m.cooldown_until("codex", "gpt-5.3-codex-spark") == reset
-    assert m.cooldown_until("codex", "gpt-5.4") == reset
-    assert m.cooldown_until("codex", None) == reset
-
-
-def test_window_limited_flag_drives_only_its_model_cooldown(tmp_path):
-    m = _m(tmp_path)
-    reset = time.time() + 600
-    m._usage["claude"] = UsageSnapshot(
-        "claude",
-        windows=[
-            UsageWindow(
-                "7d Opus",
-                42,
-                reset,
-                model="opus",
-                limited=True,
-            )
-        ],
-        source="test",
-        model="opus",
-    )
-
-    assert m.cooldown_until("claude", "claude-opus-4-6") == reset
-    assert m.cooldown_until("claude", "claude-sonnet-4-6") is None
-
-
-def test_snapshot_limited_is_display_compatibility_not_model_cooldown(tmp_path):
-    m = _m(tmp_path)
-    reset = time.time() + 600
-    m._usage["codex"] = UsageSnapshot(
-        "codex",
-        windows=[
-            UsageWindow(
-                "Spark",
-                42,
-                reset,
-                model="GPT-5.3-Codex-Spark",
-                limited=False,
-            )
-        ],
-        source="test",
-        limited=True,
-        model="GPT-5.3-Codex-Spark",
-    )
-
-    # The aggregate flag still supports old UI snapshots, but cannot prove
-    # which model window is exhausted and therefore must not block scheduling.
-    assert m.status("codex").state == "limited"
-    assert m.cooldown_until("codex", "gpt-5.3-codex-spark") is None

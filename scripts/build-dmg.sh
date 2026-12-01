@@ -124,8 +124,8 @@ trap 'exit 143' TERM
 # Install cleanup before the first allocation: if a later mktemp fails, every
 # earlier temporary path is still reclaimed by the EXIT trap.
 BUILD_VENV=$(/usr/bin/mktemp -d "$TEMP_ROOT/agentbar-build-venv.XXXXXX")
-BUILD_LOG=$(/usr/bin/mktemp "$TEMP_ROOT/agentbar-py2app.XXXXXX.log")
-REQUIREMENTS=$(/usr/bin/mktemp "$TEMP_ROOT/agentbar-requirements.XXXXXX.txt")
+BUILD_LOG=$(/usr/bin/mktemp "$TEMP_ROOT/agentbar-py2app.XXXXXX")
+REQUIREMENTS=$(/usr/bin/mktemp "$TEMP_ROOT/agentbar-requirements.XXXXXX")
 
 echo "==> 创建隔离构建环境: $PYFW"
 "$PYFW" -m venv "$BUILD_VENV"
@@ -160,26 +160,28 @@ echo "==> ad-hoc 签名并验证"
 /usr/bin/codesign --force --deep --sign - "$CANDIDATE_APP"
 /usr/bin/codesign --verify --deep --strict "$CANDIDATE_APP"
 
-echo "==> 冒烟测试冻结后的 GUI、WebKit、登录和 Web 资源依赖"
+echo "==> 冒烟测试冻结后的 GUI、登录和 Web 额度面板资源"
 SMOKE_DIR=$(/usr/bin/mktemp -d "$TEMP_ROOT/agentbar-smoke.XXXXXX")
-AGENTBAR_STATE_DIR="$SMOKE_DIR" \
+AGENTBAR_STATE_DIR="$SMOKE_DIR" PYTHONDONTWRITEBYTECODE=1 \
   "$CANDIDATE_APP/Contents/MacOS/AgentBar" --version
-AGENTBAR_STATE_DIR="$SMOKE_DIR" \
+AGENTBAR_STATE_DIR="$SMOKE_DIR" PYTHONDONTWRITEBYTECODE=1 \
   "$CANDIDATE_APP/Contents/MacOS/AgentBar" --bundle-smoke
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$CANDIDATE_APP"
 /bin/rm -rf -- "$SMOKE_DIR"
 SMOKE_DIR=""
 
 echo "==> 生成并校验 DMG"
 STAGE=$(/usr/bin/mktemp -d "$TEMP_ROOT/agentbar-dmg-stage.XXXXXX")
 /usr/bin/ditto "$CANDIDATE_APP" "$STAGE/AgentBar.app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$STAGE/AgentBar.app"
 /bin/ln -s /Applications "$STAGE/Applications"
 /bin/cat > "$STAGE/安装说明.txt" <<'EOF'
 AgentBar 安装：
 1. 把 AgentBar.app 拖到 Applications 文件夹
 2. 首次打开：右键 AgentBar.app → 打开（未公证应用需手动放行一次）
-3. 菜单栏出现 AgentBar 图标即已运行；点击可打开任务面板
+3. 菜单栏出现 AgentBar 图标即已运行；点击可打开额度面板
 
-手机访问：菜单栏 → 手机访问（扫码）；手机与 Mac 需在同一可信网络。
+多账号配置：在菜单栏选择「管理 Codex 账号」。
 
 卸载 App：退出 AgentBar 后删除 /Applications/AgentBar.app。
 ~/.agentbar 中的任务、配置与日志不会自动删除，需由用户另行备份或移除。
@@ -195,9 +197,9 @@ DMG_WORK=$(/usr/bin/mktemp -d "$TEMP_ROOT/agentbar-dmg-output.XXXXXX")
 /bin/mkdir -p "$DIST"
 PUBLISH_STAGE=$(/usr/bin/mktemp -d "$DIST/.agentbar-publish.XXXXXX")
 PUBLISH_BACKUP=$(/usr/bin/mktemp -d "$DIST/.agentbar-publish-backup.XXXXXX")
-/bin/mv "$CANDIDATE_APP" "$PUBLISH_STAGE/AgentBar.app"
+/usr/bin/ditto "$STAGE/AgentBar.app" "$PUBLISH_STAGE/AgentBar.app"
 /bin/mv "$DMG_WORK/$DMG_NAME" "$PUBLISH_STAGE/$DMG_NAME"
-/usr/bin/codesign --verify --deep --strict "$PUBLISH_STAGE/AgentBar.app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$PUBLISH_STAGE/AgentBar.app"
 /usr/bin/hdiutil verify "$PUBLISH_STAGE/$DMG_NAME" -quiet
 
 SIZE=$(/usr/bin/du -h "$PUBLISH_STAGE/$DMG_NAME" | /usr/bin/cut -f1)

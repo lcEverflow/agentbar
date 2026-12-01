@@ -99,21 +99,18 @@ def test_release_version_sources_match():
 def test_readme_documents_cli_credential_and_fallback_boundaries():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "claude auth status --json" in readme
-    assert "不读取 Keychain" in readme
     assert "legal-and-compliance#authentication-and-credential-use" in readme
     assert "codex app-server" in readme
     assert "experimental" in readme
-    assert "不读取 `auth.json` 兜底" in readme
-    assert "不内置、复制或修改 Claude Code / Codex CLI" in readme
+    assert "CODEX_HOME" in readme
 
 
 def test_py2app_declares_lazy_runtime_dependencies():
     setup_text = (ROOT / "packaging" / "py2app_setup.py").read_text(encoding="utf-8")
     entry_text = (ROOT / "packaging" / "AgentBar.py").read_text(encoding="utf-8")
-    for dependency in ("mistune", "qrcode", "websocket", "WebKit"):
+    for dependency in ("websocket", "AppKit"):
         assert f'"{dependency}"' in setup_text
     assert "index.html" in entry_text
-    assert "mobile.html" in entry_text
     assert "--bundle-smoke" in entry_text
 
 

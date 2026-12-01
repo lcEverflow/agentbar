@@ -1,48 +1,31 @@
-"""py2app entry point — launches the AgentBar menu-bar scheduler.
-
-Equivalent to `agentbar run` (menu bar mode). Double-clicking AgentBar.app
-runs this; a second launch exits quietly because the port instance-check
-in cmd_run detects the running copy.
-"""
+"""py2app entry point for the native AgentBar menu bar."""
 
 import sys
+from importlib import resources
 
-from agentbar.cli import main
+# The bundle includes source packages. Python must not add or replace cache
+# files after the app has been signed.
+sys.dont_write_bytecode = True
+
+from agentbar.cli import main  # noqa: E402
 
 
 def _bundle_smoke() -> None:
-    """Fail the release build if a lazy GUI/runtime dependency is missing.
-
-    ``agentbar --version`` only imports the CLI core. The menu bar, WebKit
-    transcript, browser login, QR, and Markdown paths are intentionally lazy,
-    so py2app can otherwise produce an app that builds successfully but fails
-    on the first click.
-    """
-    from importlib import resources
-
+    """Exercise the imports and quota dashboard resource inside the frozen app."""
     import AppKit  # noqa: F401
     import Foundation  # noqa: F401
-    import WebKit  # noqa: F401
-    import mistune  # noqa: F401
-    import qrcode  # noqa: F401
-    import qrcode.image.svg  # noqa: F401
     import websocket  # noqa: F401
 
-    from agentbar import menubar, panel_window, provider_window  # noqa: F401
+    from agentbar import menubar, provider_window  # noqa: F401
 
-    for name in ("index.html", "mobile.html"):
-        content = (
-            resources.files("agentbar")
-            .joinpath(f"web/{name}")
-            .read_text("utf-8")
-        )
-        if "<html" not in content.lower():
-            raise RuntimeError(f"bundled web resource is invalid: {name}")
+    dashboard = resources.files("agentbar").joinpath("web/index.html").read_text("utf-8")
+    if "用量与额度" not in dashboard:
+        raise RuntimeError("bundled quota dashboard is invalid")
     print("AgentBar bundle smoke test passed")
 
+
 if __name__ == "__main__":
-    # 双击启动无参数 → 默认 run；保留 CLI 透传（构建冒烟测试用 --version）。
-    args = [a for a in sys.argv[1:] if not a.startswith("-psn")]
+    args = [arg for arg in sys.argv[1:] if not arg.startswith("-psn")]
     if args == ["--bundle-smoke"]:
         _bundle_smoke()
     else:

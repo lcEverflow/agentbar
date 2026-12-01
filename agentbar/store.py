@@ -1,11 +1,10 @@
-"""State persistence: atomic JSON writes + per-task log files + runtime info."""
+"""Private, atomic discovery record for the running AgentBar instance."""
 
 from __future__ import annotations
 
 import fcntl
 import json
 import os
-import re
 import stat
 import tempfile
 import threading
@@ -14,76 +13,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-_PRIVATE_STATE_FILES = {
-    "state.json",
-    "runtime.json",
-    "menu-debug.json",
-    "agentbar.log",
-    "launchd.stdout.log",
-    "launchd.stderr.log",
-}
-_TASK_LOG_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\.log")
-_CORRUPT_STATE_NAME = re.compile(r"state\.json\.corrupt-[0-9]+")
-
-
-class StateStore:
+class RuntimeStore:
     def __init__(self, state_dir: Path):
-        self.state_dir = Path(state_dir)
-        self.state_path = self.state_dir / "state.json"
-        self.runtime_path = self.state_dir / "runtime.json"
-        self.logs_dir = self.state_dir / "logs"
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
-        for directory in (self.state_dir, self.logs_dir):
-            try:
-                os.chmod(directory, stat.S_IRWXU)
-            except OSError:
-                pass
-        self._repair_existing_permissions()
+        self.runtime_path = Path(state_dir) / "runtime.json"
         self._lock = threading.RLock()
-
-    @staticmethod
-    def _repair_private_file(path: Path) -> None:
-        """Repair a known private regular file without following symlinks."""
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        try:
-            fd = os.open(path, flags)
-        except OSError:
-            return
-        try:
-            if stat.S_ISREG(os.fstat(fd).st_mode):
-                os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
-        finally:
-            os.close(fd)
-
-    def _repair_existing_permissions(self) -> None:
-        """Self-heal permissions left by older releases, preserving contents."""
-        try:
-            state_entries = tuple(self.state_dir.iterdir())
-        except OSError:
-            state_entries = ()
-        for path in state_entries:
-            if path.name in _PRIVATE_STATE_FILES or _CORRUPT_STATE_NAME.fullmatch(path.name):
-                self._repair_private_file(path)
-
-        try:
-            log_entries = tuple(self.logs_dir.iterdir())
-        except OSError:
-            log_entries = ()
-        for path in log_entries:
-            if _TASK_LOG_NAME.fullmatch(path.name):
-                self._repair_private_file(path)
-
-    @staticmethod
-    def _safe_task_id(task_id: str) -> str:
-        if not isinstance(task_id, str) or not re.fullmatch(
-            r"[A-Za-z0-9_-]{1,64}", task_id,
-        ):
-            raise ValueError("invalid task id")
-        return task_id
 
     @staticmethod
     def _write_private_json(path: Path, payload: dict) -> None:
@@ -112,101 +45,6 @@ class StateStore:
                     os.unlink(tmp)
                 except OSError:
                     pass
-
-    # ---------- state.json ----------
-
-    def load(self) -> dict:
-        with self._lock:
-            if not self.state_path.exists():
-                return {}
-            try:
-                data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                data = None
-            if isinstance(data, dict):
-                return data
-            # Invalid JSON and valid non-object JSON are both unusable scheduler
-            # states. Back either up, then boot empty instead of crashing in
-            # Scheduler._load() on a missing dict interface.
-            backup = self.state_path.with_name(
-                f"state.json.corrupt-{time.time_ns()}"
-            )
-            try:
-                os.replace(self.state_path, backup)
-            except OSError:
-                pass
-            return {}
-
-    def save(self, data: dict) -> None:
-        with self._lock:
-            self._write_private_json(self.state_path, data)
-
-    # ---------- per-task logs ----------
-
-    def log_path(self, task_id: str) -> Path:
-        return self.logs_dir / f"{self._safe_task_id(task_id)}.log"
-
-    def open_log_append(self, task_id: str):
-        """Open a task transcript without ever creating a world-readable file."""
-        path = self.log_path(task_id)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(
-            path,
-            flags,
-            stat.S_IRUSR | stat.S_IWUSR,
-        )
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError("task log is not a regular file")
-            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
-        except Exception:
-            os.close(fd)
-            raise
-        return os.fdopen(fd, "ab")
-
-    def _open_log_read(self, task_id: str):
-        """Open an existing regular task log without following symlinks."""
-        path = self.log_path(task_id)
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(path, flags)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError("task log is not a regular file")
-        except Exception:
-            os.close(fd)
-            raise
-        return os.fdopen(fd, "rb")
-
-    def read_log_head(self, task_id: str, max_bytes: int = 16384) -> str:
-        """输出开头（codex 的 session id 打在 header，长输出会被挤出 tail）。"""
-        try:
-            with self._open_log_read(task_id) as f:
-                return f.read(max_bytes).decode("utf-8", errors="replace")
-        except OSError:
-            return ""
-
-    def read_log_tail(self, task_id: str, max_bytes: int = 65536) -> str:
-        try:
-            with self._open_log_read(task_id) as f:
-                size = os.fstat(f.fileno()).st_size
-                if size > max_bytes:
-                    f.seek(size - max_bytes)
-                data = f.read()
-            return data.decode("utf-8", errors="replace")
-        except OSError:
-            return ""
-
-    def delete_log(self, task_id: str) -> None:
-        """Delete one retired task log without following a malicious symlink."""
-        path = self.log_path(task_id)
-        with self._lock:
-            # unlink(2) removes the directory entry itself. If an attacker has
-            # replaced it with a symlink, its target is never followed.
-            path.unlink(missing_ok=True)
-
-    # ---------- runtime.json (实际端口/PID，供 CLI 客户端发现) ----------
 
     def write_runtime(self, port: int) -> None:
         with self._lock:
@@ -238,7 +76,7 @@ class StateStore:
         """Delete only this instance's discovery record.
 
         During a restart, a replacement process may bind/write runtime.json while
-        the old process is still finishing scheduler shutdown. The cross-process
+        the old process is still finishing shutdown. The cross-process
         lock makes check+unlink atomic with writes, and the PID check prevents the
         old process from erasing its replacement's record.
         """

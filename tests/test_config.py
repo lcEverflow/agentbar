@@ -102,7 +102,7 @@ def test_legacy_quota_credentials_and_claude_model_are_removed(tmp_path):
     assert loaded.quota_sources["claude"] == {"enabled": True}
     assert loaded.token == existing_admin_token
     persisted = json.loads(loaded.config_path.read_text(encoding="utf-8"))
-    assert persisted["config_schema_version"] == 3
+    assert persisted["config_schema_version"] == 4
     assert persisted["quota_sources"]["claude"] == {"enabled": True}
     serialized = json.dumps(persisted)
     assert "legacy-oauth-token" not in serialized
@@ -294,12 +294,9 @@ def test_malformed_user_config_is_repaired_before_use(tmp_path):
 
     loaded = load_settings(state_dir)
     assert loaded.port == 8737
-    assert loaded.max_parallel == 1
-    assert loaded.tick_seconds == 1.0
-    assert loaded.backoff_minutes == [5, 15, 30, 60]
     assert loaded.lan_access is False
     assert isinstance(loaded.token, str) and loaded.token
-    assert loaded.title_provider == "claude"
+    assert loaded.title_provider == "codex"
     assert set(loaded.quota_sources) == {"claude", "codex"}
 
 
@@ -320,11 +317,8 @@ def test_boolean_numbers_and_non_string_title_cannot_break_startup(tmp_path):
     loaded = load_settings(state_dir)
 
     assert loaded.port == 8737
-    assert loaded.max_parallel == 1
     assert loaded.usage_refresh_seconds == 120
-    assert loaded.tick_seconds == 1.0
-    assert loaded.backoff_minutes == [7]
-    assert loaded.title_provider == "claude"
+    assert loaded.title_provider == "codex"
 
 
 def test_non_object_json_config_is_replaced_without_crashing(tmp_path):
@@ -450,7 +444,7 @@ def test_legacy_lan_default_is_migrated_to_loopback_once(tmp_path):
     assert loaded.lan_access is False
     assert loaded.token != "old-token"
     persisted = json.loads(loaded.config_path.read_text(encoding="utf-8"))
-    assert persisted["config_schema_version"] == 3
+    assert persisted["config_schema_version"] == 4
     assert persisted["lan_access"] is False
     assert persisted["token"] == loaded.token
 
@@ -478,7 +472,7 @@ def test_non_migrating_client_load_does_not_rotate_live_legacy_token(tmp_path):
     server = load_settings(state_dir)
     assert server.token != legacy["token"]
     assert server.lan_access is False
-    assert json.loads(config_path.read_text(encoding="utf-8"))["config_schema_version"] == 3
+    assert json.loads(config_path.read_text(encoding="utf-8"))["config_schema_version"] == 4
 
 
 def test_non_migrating_client_load_does_not_rewrite_or_backup_damage(tmp_path):

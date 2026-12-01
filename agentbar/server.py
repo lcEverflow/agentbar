@@ -1,10 +1,4 @@
-"""Localhost HTTP API + task manager web UI (+ optional LAN access for mobile).
-
-安全：默认绑 127.0.0.1；lan_access=true 时绑 0.0.0.0 供同局域网手机访问。
-所有 /api（除 /api/ping）要求 Header token。Host 头校验只放行
-IP 字面量（DNS rebinding 必须借助域名，放行裸 IP 不破坏该防御）。
-token 存于 state 目录 config.json（0600）。
-"""
+"""Authenticated quota dashboard and settings API."""
 
 from __future__ import annotations
 
@@ -13,16 +7,18 @@ import ipaddress
 import json
 import logging
 import re
-import socket
+import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import urlencode, urlparse
 
 from . import __version__
 from .browser_cookies import CookieImportError, import_cookie_header
+from .codex_accounts import codex_account_home, codex_login_command, ensure_codex_home
 from .config import (
+    CODEX_ACCOUNT_ID,
     DEFAULT_QUOTA_SOURCES,
     DEFAULT_PROVIDERS,
     PROVIDER_HOSTS,
@@ -30,7 +26,7 @@ from .config import (
     Settings,
     save_settings,
 )
-from .scheduler import Scheduler
+from .quota import QuotaMonitor
 from .usage import credential_status
 
 log = logging.getLogger("agentbar.server")
@@ -90,7 +86,7 @@ class _RequestAdmission:
 
     def close(self) -> None:
         # Event.set() does not wait for a long-running handler. Every mutation
-        # checks this predicate again immediately before touching core/settings.
+        # checks this predicate again immediately before touching the monitor or settings.
         self.stopping.set()
 
     def require_open(self) -> None:
@@ -135,19 +131,6 @@ def _is_ip_literal(host: str) -> bool:
         return True
     except ValueError:
         return False
-
-
-def lan_ip() -> str | None:
-    """Best-effort LAN IP：UDP connect 只选路由不发包，离线也不阻塞。"""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        return None if ip.startswith("127.") else ip
-    except OSError:
-        return None
-    finally:
-        s.close()
 
 
 def _cookie_preview(cookie: str) -> str:
@@ -226,12 +209,22 @@ def _credential_action_message(source: str, diagnostic: dict) -> str:
     return f"未检测到 {name} 登录态；请先在对应 CLI 中完成登录，再重新检测。"
 
 
-def _provider_config_payload(settings: Settings, *, refresh_credentials=False) -> dict:
+def _provider_config_payload(settings: Settings) -> dict:
     with settings._lock:
         saved_providers = json.loads(json.dumps(settings.providers or {}))
         saved_sources = json.loads(json.dumps(settings.quota_sources or {}))
         usage_auto_refresh = bool(settings.usage_auto_refresh)
         title_provider = settings.title_provider
+        accounts = [
+            {
+                "id": key,
+                "name": entry["name"],
+                "model": entry["model"],
+                "enabled": entry["enabled"],
+                "login_command": codex_login_command(settings, key),
+            }
+            for key, entry in settings.codex_accounts.items()
+        ]
     providers = {}
     for name, defaults in DEFAULT_PROVIDERS.items():
         cfg = saved_providers.get(name) or {}
@@ -254,14 +247,12 @@ def _provider_config_payload(settings: Settings, *, refresh_credentials=False) -
                     {"model": str((saved_sources.get(name) or {}).get("model") or "")}
                     if name == "codex" else {}
                 ),
-                **_quota_credential_diagnostic(
-                    name, settings=settings, refresh=refresh_credentials,
-                ),
             }
             for name in DEFAULT_QUOTA_SOURCES
         },
         "usage_auto_refresh": usage_auto_refresh,
         "title_provider": title_provider,
+        "codex_accounts": accounts,
     }
 
 
@@ -335,7 +326,8 @@ def _apply_provider_settings(
         if "title_provider" in payload:
             title = payload.get("title_provider")
             if not isinstance(title, str) or title not in {
-                "claude", "codex", *DEFAULT_PROVIDERS.keys(),
+                *DEFAULT_QUOTA_SOURCES, *DEFAULT_PROVIDERS,
+                *(f"codex:{key}" for key in settings.codex_accounts),
             }:
                 raise ValueError("title_provider 无效")
             next_title = title
@@ -392,6 +384,68 @@ def _apply_provider_settings(
             raise
 
 
+def _apply_codex_account(settings: Settings, payload: dict) -> None:
+    action = payload.get("action")
+    key = payload.get("id")
+    if action not in ("add", "update", "remove"):
+        raise ValueError("无效的 Codex 账号操作")
+    if action != "add" and (
+        not isinstance(key, str) or not CODEX_ACCOUNT_ID.fullmatch(key)
+    ):
+        raise ValueError("无效的 Codex 账号配置 ID")
+    allowed = {"action"} if action == "add" else {"action", "id"}
+    if action != "remove":
+        allowed.update({"name", "model", "enabled"})
+    if set(payload) - allowed:
+        raise ValueError("账号配置只接受名称、启用状态和 limitId")
+
+    with settings._lock:
+        old_accounts = settings.codex_accounts
+        old_title = settings.title_provider
+        accounts = dict(old_accounts)
+        title = old_title
+        if action != "add" and key not in accounts:
+            raise ValueError("此 Codex 账号已移除，请重新加载面板")
+        if action == "remove":
+            accounts.pop(key)
+            if title == f"codex:{key}":
+                title = "codex"
+        else:
+            previous = accounts.get(key, {"name": "", "model": "", "enabled": True})
+            name = _clean_credential_field(payload.get("name", previous["name"]), "账号名称", 64)
+            if not name or any(ord(char) < 32 or ord(char) == 127 for char in name):
+                raise ValueError("请输入有效的账号名称")
+            if name == "默认账号" or any(
+                entry["name"].casefold() == name.casefold()
+                for account_id, entry in accounts.items()
+                if account_id != key
+            ):
+                raise ValueError("该 Codex 账号名称已被使用")
+            model = _clean_credential_field(payload.get("model", previous["model"]), "limitId", 160)
+            enabled = _clean_bool_field(payload.get("enabled", previous["enabled"]), "启用账号")
+            if action == "add":
+                key = secrets.token_hex(8)
+                home = codex_account_home(settings, key)
+                while key in accounts or home.exists():
+                    key = secrets.token_hex(8)
+                    home = codex_account_home(settings, key)
+                ensure_codex_home(home)
+            accounts[key] = {"name": name, "model": model, "enabled": enabled}
+        settings.codex_accounts = accounts
+        settings.title_provider = title
+        try:
+            save_settings(settings)
+        except Exception:
+            settings.codex_accounts = old_accounts
+            settings.title_provider = old_title
+            if action == "add":
+                try:
+                    home.rmdir()
+                except OSError:
+                    pass
+            raise
+
+
 def _clean_credential_field(value, label: str, max_len: int) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label}必须是字符串")
@@ -410,17 +464,11 @@ def _clean_bool_field(value, label: str) -> bool:
 
 
 class ApiServer:
-    def __init__(self, core: Scheduler, settings: Settings):
-        self.core = core
+    def __init__(self, monitor: QuotaMonitor, settings: Settings):
         self.settings = settings
-        # menu bar 进程注入：把 action 转发到主线程菜单分发器（调试/远程触发用）
-        self.hooks: dict = {"dispatch": None}
-        # 动态 Host 白名单（公网隧道域名启动后注册进来；其余域名一律 403）
-        self.extra_hosts: set[str] = set()
+        self.monitor = monitor
         self._admission = _RequestAdmission()
-        handler = _make_handler(
-            core, settings, self.hooks, self.extra_hosts, self._admission
-        )
+        handler = _make_handler(monitor, settings, self._admission)
         bind = "0.0.0.0" if settings.lan_access else "127.0.0.1"
         self.httpd = ThreadingHTTPServer((bind, settings.port), handler)
         # We provide our own bounded drain. ThreadingMixIn's default unbounded
@@ -442,33 +490,13 @@ class ApiServer:
         return self._admission.stopping.is_set()
 
     def url(self, with_token: bool = False, **query: str) -> str:
-        """Return a local panel URL, optionally carrying an authenticated UI intent.
-
-        The menu-bar quick-add action deliberately uses the same full editor as
-        the panel; a native one-line prompt dialog cannot safely expose cwd,
-        model, effort and permission choices.
-        """
+        """Return a local dashboard link; its token stays in the URL fragment."""
         base = f"http://127.0.0.1:{self.port}/"
         params = {key: str(value) for key, value in query.items() if value is not None}
         query_string = f"?{urlencode(params)}" if params else ""
         # Fragment 不会进入 HTTP request line / proxy log / Referer。
         fragment = f"#{urlencode({'token': self.settings.token})}" if with_token else ""
         return base + query_string + fragment
-
-    def allow_host(self, hostname: str) -> None:
-        self.extra_hosts.add(hostname.lower())
-
-    def disallow_host(self, hostname: str) -> None:
-        self.extra_hosts.discard(hostname.lower())
-
-    def mobile_url(self) -> str | None:
-        """手机可扫的 LAN 地址（带 token）；未启用 LAN 或取不到 IP 时返回 None。"""
-        if not self.settings.lan_access:
-            return None
-        ip = lan_ip()
-        if not ip:
-            return None
-        return f"http://{ip}:{self.port}/m#{urlencode({'token': self.settings.token})}"
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -511,16 +539,7 @@ def _load_web(name: str) -> str:
     return resources.files("agentbar").joinpath(f"web/{name}").read_text("utf-8")
 
 
-def _make_handler(
-    core: Scheduler,
-    settings: Settings,
-    hooks: dict | None = None,
-    extra_hosts: set | None = None,
-    admission: _RequestAdmission | None = None,
-):
-    hooks = hooks if hooks is not None else {}
-    extra_hosts = extra_hosts if extra_hosts is not None else set()
-    admission = admission if admission is not None else _RequestAdmission()
+def _make_handler(monitor: QuotaMonitor, settings: Settings, admission: _RequestAdmission):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"AgentBar/{__version__}"
         sys_version = ""
@@ -588,17 +607,16 @@ def _make_handler(
 
         def _host_ok(self) -> bool:
             host = _host_of(self.headers.get("Host"))
-            if host in ALLOWED_HOSTS or host in extra_hosts:
+            if host in ALLOWED_HOSTS:
                 return True
             # LAN 模式放行 IP 字面量（手机浏览器以 http://10.x.x.x:8737 访问）。
             # 其余域名一律拒绝：DNS rebinding 攻击必须经由域名；
-            # 公网隧道域名走 extra_hosts 动态注册。
             return settings.lan_access and _is_ip_literal(host)
 
-        def _authed(self, _query: dict) -> bool:
+        def _authed(self) -> bool:
             # Query token 会泄漏到访问日志/历史/Referer，只接受请求头。
             token = self.headers.get("X-Agentbar-Token") or ""
-            return bool(token) and hmac.compare_digest(token, settings.token)
+            return bool(token) and hmac.compare_digest(token.encode(), settings.token.encode())
 
         def _body(self) -> dict:
             try:
@@ -639,7 +657,7 @@ def _make_handler(
             })
 
         def _trusted_local(self) -> bool:
-            """Only a direct local request may touch credentials or local UI hooks.
+            """Only a direct local request may touch credentials or account settings.
 
             Cloudflared and other reverse proxies connect from 127.0.0.1 too, so
             peer IP alone is not a trust boundary. Require a loopback Host and
@@ -669,37 +687,19 @@ def _make_handler(
             if not self._host_ok():
                 self._json(403, {"ok": False, "error": "bad host"})
                 return
-            u = urlparse(self.path)
-            q = parse_qs(u.query)
-            path = u.path.rstrip("/") or "/"
+            path = urlparse(self.path).path.rstrip("/") or "/"
 
-            if path == "/":
+            if path in {"/", "/m"}:
                 self._html(_INDEX_HTML)
-                return
-            if path == "/m":
-                self._html(_MOBILE_HTML)
                 return
             if path == "/api/ping":
                 self._json(200, {"ok": True, "app": "agentbar", "version": __version__})
                 return
-            if not self._authed(q):
+            if not self._authed():
                 self._json(401, {"ok": False, "error": "unauthorized"})
                 return
             if path == "/api/state":
-                snap = core.snapshot()
-                tstat = hooks.get("tunnel_status")
-                if tstat:
-                    try:
-                        snap["tunnel"] = tstat()
-                    except Exception:
-                        pass
-                self._json(200, {"ok": True, **snap})
-                return
-            if path == "/api/tools":
-                tools = [a.availability() for a in core.registry.values()]
-                self._json(200, {"ok": True, "tools": tools,
-                                 "default_cwd": settings.default_cwd,
-                                 "allow_full_profile": settings.allow_full_profile})
+                self._json(200, {"ok": True, **monitor.snapshot()})
                 return
             if path == "/api/provider-config":
                 if not self._trusted_local():
@@ -710,70 +710,6 @@ def _make_handler(
                     return
                 self._json(200, _provider_config_payload(settings))
                 return
-            parts = path.split("/")
-            if len(parts) == 5 and parts[1:3] == ["api", "tasks"] and parts[4] == "log":
-                task_id = parts[3]
-                with core._lock:
-                    task_exists = task_id in core._tasks
-                if not task_exists:
-                    self._json(404, {"ok": False, "error": "任务不存在"})
-                    return
-                try:
-                    tail = int(q.get("tail_bytes", ["30000"])[0])
-                except (TypeError, ValueError):
-                    tail = 30_000
-                tail = min(max(0, tail), 200_000)
-                try:
-                    text = core.store.read_log_tail(task_id, tail)
-                except ValueError:
-                    self._json(400, {"ok": False, "error": "任务 ID 无效"})
-                    return
-                self._json(200, {"ok": True, "log": text})
-                return
-            if len(parts) == 5 and parts[1:3] == ["api", "tasks"] and parts[4] == "transcript":
-                from .transcript import (
-                    find_session_file,
-                    parse_transcript,
-                    recover_session_id,
-                )
-                task_id = parts[3]
-                with core._lock:
-                    t = core._tasks.get(task_id)
-                if not t:
-                    self._json(404, {"ok": False, "error": "任务不存在"})
-                    return
-                if not t.session_id:
-                    sid = recover_session_id(t.tool, t.cwd, t.started_at, t.finished_at)
-                    if sid:
-                        with core._lock:
-                            if not t.session_id:
-                                try:
-                                    admission.require_open()
-                                except _AdmissionClosed:
-                                    self._reject_if_stopping()
-                                    return
-                                checkpoint = t.to_dict()
-                                t.session_id = sid
-                                try:
-                                    core._persist_locked()
-                                except OSError:
-                                    core._restore_task_locked(t, checkpoint)
-                                    self._persistence_unavailable(
-                                        "recovered transcript session"
-                                    )
-                                    return
-                if not t.session_id:
-                    self._json(200, {"ok": True, "transcript": "", "message": "该任务尚无会话 ID"})
-                    return
-                path = find_session_file(t.tool, t.cwd, t.session_id)
-                if not path:
-                    self._json(200, {"ok": True, "transcript": "",
-                                     "message": f"未找到会话文件（sid={t.session_id}）"})
-                    return
-                text = parse_transcript(t.tool, path)
-                self._json(200, {"ok": True, "transcript": text,
-                                 "session_id": t.session_id, "path": str(path)})
-                return
             self._json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
@@ -782,21 +718,19 @@ def _make_handler(
             if not self._host_ok():
                 self._json(403, {"ok": False, "error": "bad host"})
                 return
-            u = urlparse(self.path)
-            q = parse_qs(u.query)
-            path = u.path.rstrip("/")
-            if not self._authed(q):
+            path = urlparse(self.path).path.rstrip("/")
+            if not self._authed():
                 self._json(401, {"ok": False, "error": "unauthorized"})
                 return
-            # Reject secret/UI-local routes before reading their request body.
-            # A proxied browser must never upload a credential to Cloudflare or
-            # a LAN hop only to receive a 403 after the bytes have been consumed.
             local_only = {
                 "/api/provider-config",
                 "/api/provider-config/detect-credential",
                 "/api/provider-config/import-cookie",
-                "/api/debug/dispatch",
+                "/api/codex-accounts",
             }
+            if path not in local_only and path != "/api/quota/refresh":
+                self._json(404, {"ok": False, "error": "not found"})
+                return
             if path in local_only and not self._trusted_local():
                 self._json(403, {"ok": False, "error": "该操作仅允许本机直连"})
                 return
@@ -806,93 +740,36 @@ def _make_handler(
                 self._json(e.status, {"ok": False, "error": str(e)})
                 return
 
-            if path == "/api/tasks":
-                try:
-                    admission.require_open()
-                    t = core.add_task(
-                        prompt=body.get("prompt", ""),
-                        tool=body.get("tool", "claude"),
-                        cwd=body.get("cwd", ""),
-                        title=body.get("title"),
-                        profile=body.get("profile", "edits"),
-                        model=body.get("model"),
-                        effort=body.get("effort"),
-                        scheduled_at=body.get("scheduled_at"),
-                        before_commit=admission.require_open,
-                    )
-                except _AdmissionClosed:
-                    self._reject_if_stopping()
-                    return
-                except ValueError as e:
-                    self._json(400, {"ok": False, "error": str(e)})
-                    return
-                except OSError:
-                    self._persistence_unavailable("add task")
-                    return
-                self._json(200, {"ok": True, "task": t.to_dict()})
-                return
-            if path == "/api/pause-all":
-                try:
-                    admission.require_open()
-                    core.pause_all(before_commit=admission.require_open)
-                except _AdmissionClosed:
-                    self._reject_if_stopping()
-                    return
-                except ValueError as e:
-                    self._json(400, {"ok": False, "error": str(e)})
-                    return
-                except OSError:
-                    self._persistence_unavailable("pause all")
-                    return
-                self._json(200, {"ok": True})
-                return
-            if path == "/api/resume-all":
-                try:
-                    admission.require_open()
-                    core.resume_all(before_commit=admission.require_open)
-                except _AdmissionClosed:
-                    self._reject_if_stopping()
-                    return
-                except ValueError as e:
-                    self._json(400, {"ok": False, "error": str(e)})
-                    return
-                except OSError:
-                    self._persistence_unavailable("resume all")
-                    return
-                self._json(200, {"ok": True})
-                return
             if path == "/api/quota/refresh":
-                tool = str(body.get("tool") or "").strip()
-                if not tool:
-                    self._json(400, {
-                        "ok": False,
-                        "error": "必须指定一个已启用的额度来源",
-                    })
+                tool = body.get("tool")
+                if set(body) - {"tool"} or (
+                    tool is not None and (
+                        not isinstance(tool, str) or tool not in monitor.provider_tools()
+                    )
+                ):
+                    self._json(400, {"ok": False, "error": "请选择已启用的额度来源"})
                     return
-                if tool not in core.quota.provider_tools():
-                    if tool in DEFAULT_QUOTA_SOURCES:
-                        diagnostic = _quota_credential_diagnostic(
-                            tool, settings=settings,
-                        )
-                        error = (
-                            _credential_action_message(tool, diagnostic)
-                            if not diagnostic["credential_available"]
-                            else f"额度来源 {tool!r} 尚未启用，请先保存启用设置"
-                        )
-                    else:
-                        error = f"未启用的额度来源: {tool!r}"
-                    self._json(400, {"ok": False, "error": error})
-                    return
+                if not self._reject_if_stopping():
+                    monitor.refresh_now(tool)
+                    self._json(202, {"ok": True, "message": "已请求刷新额度"})
+                return
+
+            if path == "/api/codex-accounts":
                 try:
-                    admission.require_open()
+                    with settings._lock:
+                        admission.require_open()
+                        _apply_codex_account(settings, body)
+                        monitor.reload_fetchers()
                 except _AdmissionClosed:
                     self._reject_if_stopping()
                     return
-                core.quota.refresh_now(tool)
-                self._json(202, {
-                    "ok": True,
-                    "message": f"{tool} 额度刷新已触发",
-                })
+                except ValueError as e:
+                    self._json(400, {"ok": False, "error": str(e)})
+                    return
+                except OSError:
+                    self._persistence_unavailable("Codex account")
+                    return
+                self._json(200, _provider_config_payload(settings))
                 return
             if path == "/api/provider-config":
                 if not self._trusted_local():
@@ -902,10 +779,11 @@ def _make_handler(
                     })
                     return
                 try:
-                    _apply_provider_settings(
-                        settings, body, before_commit=admission.require_open,
-                    )
-                    core.quota.reload_fetchers()
+                    with settings._lock:
+                        _apply_provider_settings(
+                            settings, body, before_commit=admission.require_open,
+                        )
+                        monitor.reload_fetchers()
                 except _AdmissionClosed:
                     self._reject_if_stopping()
                     return
@@ -938,7 +816,7 @@ def _make_handler(
                     })
                     return
                 source = body.get("source")
-                if source not in DEFAULT_QUOTA_SOURCES:
+                if not isinstance(source, str) or source not in DEFAULT_QUOTA_SOURCES:
                     self._json(400, {
                         "ok": False,
                         "error": f"未知 quota source: {source!r}",
@@ -949,7 +827,7 @@ def _make_handler(
                 )
                 try:
                     admission.require_open()
-                    core.quota.reload_fetchers(refresh=False)
+                    monitor.reload_fetchers(refresh=False)
                 except _AdmissionClosed:
                     self._reject_if_stopping()
                     return
@@ -961,7 +839,7 @@ def _make_handler(
                     )
                 refreshed = False
                 if diagnostic["credential_available"] and enabled:
-                    core.quota.refresh_now(source)
+                    monitor.refresh_now(source)
                     refreshed = True
                 message = (
                     f"{source} CLI 登录态已重新检测"
@@ -972,6 +850,7 @@ def _make_handler(
                 self._json(200, {
                     **_provider_config_payload(settings),
                     "message": message,
+                    **diagnostic,
                 })
                 return
             if path == "/api/provider-config/import-cookie":
@@ -1012,7 +891,7 @@ def _make_handler(
                         except Exception:
                             settings.providers = old_providers
                             raise
-                    core.quota.reload_fetchers()
+                    monitor.reload_fetchers()
                 except _AdmissionClosed:
                     self._reject_if_stopping()
                     return
@@ -1034,92 +913,5 @@ def _make_handler(
                     ),
                 })
                 return
-            if path == "/api/debug/dispatch":
-                # 触发与真实菜单点击完全相同的 _dispatch 路径（主线程执行），
-                # 用于无 GUI 交互的端到端验证。白名单限定只读性动作。
-                if not self._trusted_local():
-                    self._json(403, {"ok": False, "error": "本机 UI 调试通道仅允许本机直连"})
-                    return
-                fn = hooks.get("dispatch")
-                action = str(body.get("action") or "")
-                if fn is None:
-                    self._json(404, {"ok": False,
-                                     "error": "menu bar 未运行（headless 无此通道）"})
-                    return
-                scoped_refresh = (
-                    action.startswith("refresh_quota:")
-                    and bool(action.split(":", 1)[1].strip())
-                )
-                allowed = action in {
-                    "open_panel", "quick_add", "provider_settings",
-                    "tunnel_start", "tunnel_stop",
-                } or scoped_refresh
-                if not allowed:
-                    self._json(400, {"ok": False, "error": f"action 不在白名单: {action!r}"})
-                    return
-                try:
-                    admission.require_open()
-                except _AdmissionClosed:
-                    self._reject_if_stopping()
-                    return
-                fn(action)
-                self._json(202, {"ok": True, "action": action})
-                return
-            parts = path.split("/")
-            if len(parts) == 5 and parts[1:3] == ["api", "tasks"]:
-                try:
-                    admission.require_open()
-                    ok, msg = core.act(
-                        parts[3], parts[4], before_commit=admission.require_open,
-                    )
-                except _AdmissionClosed:
-                    self._reject_if_stopping()
-                    return
-                except OSError:
-                    self._persistence_unavailable("task action")
-                    return
-                self._json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
-                return
-            self._json(404, {"ok": False, "error": "not found"})
-
-        def do_PUT(self):
-            if self._reject_if_stopping():
-                return
-            if not self._host_ok():
-                self._json(403, {"ok": False, "error": "bad host"})
-                return
-            u = urlparse(self.path)
-            q = parse_qs(u.query)
-            path = u.path.rstrip("/")
-            if not self._authed(q):
-                self._json(401, {"ok": False, "error": "unauthorized"})
-                return
-
-            parts = path.split("/")
-            if len(parts) != 4 or parts[1:3] != ["api", "tasks"]:
-                self._json(404, {"ok": False, "error": "not found"})
-                return
-            try:
-                body = self._body()
-            except _BodyError as e:
-                self._json(e.status, {"ok": False, "error": str(e)})
-                return
-            try:
-                admission.require_open()
-                t = core.edit_task(
-                    parts[3], body, before_commit=admission.require_open,
-                )
-            except _AdmissionClosed:
-                self._reject_if_stopping()
-                return
-            except ValueError as e:
-                self._json(400, {"ok": False, "error": str(e)})
-                return
-            except OSError:
-                self._persistence_unavailable("edit task")
-                return
-            self._json(200, {"ok": True, "task": t.to_dict()})
-
     _INDEX_HTML = _load_web("index.html")
-    _MOBILE_HTML = _load_web("mobile.html")
     return Handler

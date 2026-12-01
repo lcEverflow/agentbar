@@ -5,8 +5,8 @@ from __future__ import annotations
 import copy
 import fcntl
 import json
-import math
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_PORT = 8737
-CONFIG_SCHEMA_VERSION = 3
+CONFIG_SCHEMA_VERSION = 4
+CODEX_ACCOUNT_ID = re.compile(r"[a-f0-9]{16}")
 LEGACY_CLAUDE_CREDENTIAL_CACHE = "claude_credentials.json"
 LEGACY_CLAUDE_CREDENTIAL_TEMP = "claude_credentials.tmp"
 
@@ -91,7 +92,7 @@ def _merge_providers(user: dict | None) -> dict:
 
 
 def _merge_quota_sources(user: dict | None) -> dict:
-    """Return the token-free v3 quota-source configuration."""
+    """Return the token-free quota-source configuration."""
     merged = copy.deepcopy(DEFAULT_QUOTA_SOURCES)
     user = user if isinstance(user, dict) else {}
     for name, defaults in merged.items():
@@ -112,6 +113,35 @@ def _merge_quota_sources(user: dict | None) -> dict:
     return merged
 
 
+def _merge_codex_accounts(user: dict | None) -> dict:
+    """Keep only known account fields and safe, stable directory names."""
+    accounts = {}
+    names = {"默认账号"}
+    if not isinstance(user, dict):
+        return accounts
+    for key, account in user.items():
+        if not isinstance(key, str) or not CODEX_ACCOUNT_ID.fullmatch(key):
+            continue
+        if not isinstance(account, dict):
+            continue
+        name = account.get("name")
+        model = account.get("model", "")
+        if not isinstance(name, str) or not name.strip() or len(name) > 64:
+            continue
+        name = name.strip()
+        if name.casefold() in names or any(ord(char) < 32 or ord(char) == 127 for char in name):
+            continue
+        names.add(name.casefold())
+        if not isinstance(model, str) or len(model) > 160 or any(char in model for char in "\r\n\x00"):
+            model = ""
+        accounts[key] = {
+            "name": name,
+            "enabled": account.get("enabled") is True,
+            "model": model.strip(),
+        }
+    return accounts
+
+
 def default_state_dir() -> Path:
     env = os.environ.get("AGENTBAR_STATE_DIR")
     if env:
@@ -124,16 +154,9 @@ class Settings:
     state_dir: Path
     config_schema_version: int = CONFIG_SCHEMA_VERSION
     port: int = DEFAULT_PORT
-    max_parallel: int = 1          # 全局并行度，1 = 串行
-    per_tool_limit: int = 1        # 每个 AI CLI 的并行上限
-    default_cwd: str = str(Path.home())
-    allow_full_profile: bool = False   # 高权限档位默认关闭
-    task_timeout_seconds: int = 7200   # 单任务运行上限
-    backoff_minutes: list[float] = field(default_factory=lambda: [5, 15, 30, 60])
     usage_refresh_seconds: int = 120    # 订阅额度接口轮询间隔（最小 30 秒）
     # 默认仅启动时、保存设置后或用户手动点击时刷新；避免后台反复请求。
     usage_auto_refresh: bool = False
-    tick_seconds: float = 1.0
     tool_paths: dict = field(default_factory=dict)  # 手动指定 CLI 路径: {"claude": "/path"}
     lan_access: bool = False       # 默认只绑定本机；显式开启后才允许局域网手机访问
     token: str = ""
@@ -142,7 +165,8 @@ class Settings:
     # Claude CLI 登录状态 / Codex App Server 额度；不持久化 OAuth 凭据。
     quota_sources: dict = field(default_factory=lambda: copy.deepcopy(DEFAULT_QUOTA_SOURCES))
     # 菜单栏标题显示哪个 provider 的用量百分比：claude / codex / mytoken / tokenverse
-    title_provider: str = "claude"
+    title_provider: str = "codex"
+    codex_accounts: dict = field(default_factory=dict)
     _lock: threading.RLock = field(
         default_factory=threading.RLock,
         repr=False,
@@ -157,12 +181,6 @@ class Settings:
 _PERSISTED_KEYS = (
     "config_schema_version",
     "port",
-    "max_parallel",
-    "per_tool_limit",
-    "default_cwd",
-    "allow_full_profile",
-    "task_timeout_seconds",
-    "backoff_minutes",
     "usage_refresh_seconds",
     "usage_auto_refresh",
     "tool_paths",
@@ -171,6 +189,7 @@ _PERSISTED_KEYS = (
     "providers",
     "quota_sources",
     "title_provider",
+    "codex_accounts",
 )
 
 
@@ -187,26 +206,11 @@ def _normalize_loaded_settings(s: Settings) -> bool:
             return default
         return parsed if low <= parsed <= high else default
 
-    def bounded_float(value, default: float, low: float, high: float) -> float:
-        if isinstance(value, bool):
-            return default
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return default
-        return parsed if math.isfinite(parsed) and low <= parsed <= high else default
-
     s.port = bounded_int(s.port, DEFAULT_PORT, 1, 65_535)
     s.config_schema_version = CONFIG_SCHEMA_VERSION
-    s.max_parallel = bounded_int(s.max_parallel, 1, 1, 64)
-    s.per_tool_limit = bounded_int(s.per_tool_limit, 1, 1, 64)
-    s.task_timeout_seconds = bounded_int(s.task_timeout_seconds, 7200, 1, 604_800)
     s.usage_refresh_seconds = bounded_int(s.usage_refresh_seconds, 120, 30, 86_400)
-    s.tick_seconds = bounded_float(s.tick_seconds, 1.0, 0.05, 60.0)
-    s.allow_full_profile = s.allow_full_profile if isinstance(s.allow_full_profile, bool) else False
     s.usage_auto_refresh = s.usage_auto_refresh if isinstance(s.usage_auto_refresh, bool) else False
     s.lan_access = s.lan_access if isinstance(s.lan_access, bool) else False
-    s.default_cwd = s.default_cwd if isinstance(s.default_cwd, str) and s.default_cwd else str(Path.home())
     s.token = (
         s.token
         if isinstance(s.token, str)
@@ -219,16 +223,12 @@ def _normalize_loaded_settings(s: Settings) -> bool:
         if isinstance(s.tool_paths, dict)
         else {}
     )
-    raw_backoff = s.backoff_minutes if isinstance(s.backoff_minutes, list) else []
-    backoff = []
-    for value in raw_backoff:
-        parsed = bounded_float(value, -1, 0, 10_080)
-        if parsed >= 0:
-            backoff.append(parsed)
-    s.backoff_minutes = backoff or [5, 15, 30, 60]
-    allowed_titles = {*DEFAULT_QUOTA_SOURCES, *DEFAULT_PROVIDERS}
+    allowed_titles = {
+        *DEFAULT_QUOTA_SOURCES, *DEFAULT_PROVIDERS,
+        *(f"codex:{key}" for key in s.codex_accounts),
+    }
     if not isinstance(s.title_provider, str) or s.title_provider not in allowed_titles:
-        s.title_provider = "claude"
+        s.title_provider = "codex"
     return before != {key: getattr(s, key) for key in _PERSISTED_KEYS}
 
 
@@ -240,7 +240,7 @@ def load_settings(
     sd = Path(state_dir).expanduser() if state_dir else default_state_dir()
     sd.mkdir(parents=True, exist_ok=True)
     try:
-        os.chmod(sd, stat.S_IRWXU)  # 0700：state 目录含 token 与任务日志
+        os.chmod(sd, stat.S_IRWXU)  # 0700：状态目录包含配置与登录数据
     except OSError:
         pass
 
@@ -313,6 +313,7 @@ def _load_settings_holding_file_lock(
     # providers 始终与内置默认深合并：老 config 缺字段时补齐，未知 provider 丢弃。
     s.providers = _merge_providers(data.get("providers"))
     s.quota_sources = _merge_quota_sources(data.get("quota_sources"))
+    s.codex_accounts = _merge_codex_accounts(data.get("codex_accounts"))
     normalized = _normalize_loaded_settings(s)
     if not migrate and isinstance(data.get("token"), str):
         # The provisional CLI client must authenticate exactly as an already
@@ -333,6 +334,7 @@ def _load_settings_holding_file_lock(
         or normalized
         or data.get("providers") != s.providers
         or data.get("quota_sources") != s.quota_sources
+        or data.get("codex_accounts") != s.codex_accounts
     )
     if not s.token:
         s.token = secrets.token_urlsafe(24)
@@ -452,6 +454,7 @@ def save_settings(s: Settings) -> None:
         # Never persist legacy credentials even if an older UI/client mutates a
         # Settings object in memory before calling save.
         s.quota_sources = _merge_quota_sources(s.quota_sources)
+        s.codex_accounts = _merge_codex_accounts(s.codex_accounts)
         cfg = s.config_path
         cfg.parent.mkdir(parents=True, exist_ok=True)
         lock_path = cfg.with_name(".config.lock")
